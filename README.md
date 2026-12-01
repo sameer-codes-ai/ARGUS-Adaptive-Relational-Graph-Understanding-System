@@ -1,7 +1,7 @@
 # ARGUS — Adaptive Relational Graph Understanding for Surveillance
 
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.1+-ee4c2c.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-26%20passed-success.svg)](tests/test_all_fixes.py)
+[![Tests](https://img.shields.io/badge/tests-37%20passed-success.svg)](tests/test_all_fixes.py)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](https://www.python.org/)
 
@@ -91,44 +91,52 @@ cd ARGUS
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
-# Install dependencies
+# Install dependencies (or editable install with outer-layer & dev extras)
 pip install -r requirements.txt
+# pip install -e ".[outer,dev]"
 ```
 
 ### 2. Run Tests
 
-Verify all 26 unit and integration tests across the complete dual-layer pipeline:
+Verify all 37 unit and integration tests across the complete dual-layer pipeline:
 
 ```powershell
+# Full suite (unit + integration)
 python -m pytest tests/ -v
-```
 
-All 26 tests pass with 100% success.
+# Fast unit tests only
+python -m pytest tests/ -m "not integration" -v
+```
 
 ### 3. Launch Live Interactive Web Demo
 
-Launch the browser-based surveillance monitoring UI:
+Launch the browser-based surveillance monitoring UI (binds to `127.0.0.1` by default; pass `--host 0.0.0.0` or `--cors-origin <origin>` if needed):
 
 ```powershell
 # Double-click run_demo.bat, or run:
-python web_demo.py --port 7860
+python web_demo.py --port 7860 --checkpoint outputs/checkpoints_rlvd/best.pt
 ```
 
-Navigate to **`http://localhost:7860`** to:
+> **Checkpoint safety:** `web_demo.py`, `infer.py`, `evaluate.py`, and `train.py` default to safe `weights_only=True` checkpoint loading (pass `--unsafe-load` only for trusted legacy pickled checkpoints). `web_demo.py` and `infer.py` fail fast if the checkpoint path does not exist unless `--allow-untrained` is explicitly provided.
+
+Navigate to **`http://127.0.0.1:7860`** to:
 - Test 1-click curated benchmark presets (**Street Violence**, **Assault**, **Store Robbery**, **Public Walkway**).
-- Upload custom CCTV / RTSP video files.
+- Upload custom CCTV / RTSP video files (validated up to 100 MB).
 - Scrub interactive video playback with detected actor bounding boxes and EdgeGAT relational links.
-- View real-time synchronized Anomaly Timeline graphs (Chart.js) and automated hysteresis threat alerts.
+- View real-time synchronized Anomaly Timeline graphs (Chart.js), live `/api/report` audit exports, and automated threat alerts.
 
 ---
 
 ## Inference & Interactive Dashboard
 
-Run end-to-end inference on any video or folder of frames. Add `--dashboard <path>` to export a self-contained monitoring dashboard:
+Run end-to-end inference on any video or folder of frames. Add `--dashboard <path>` to export a self-contained monitoring dashboard, and `--stream` to process long videos in sequential chunks with FIFO temporal memory:
 
 ```powershell
 # Run inference with interactive HTML dashboard export
-python infer.py --input "path/to/video.mp4" --checkpoint outputs/checkpoints/best.pt --dashboard outputs/dashboard.html
+python infer.py --input "path/to/video.mp4" --checkpoint outputs/checkpoints_rlvd/best.pt --threshold 0.35 --dashboard outputs/dashboard.html
+
+# Streaming chunked inference on longer clips
+python infer.py --input "path/to/video.mp4" --checkpoint outputs/checkpoints_rlvd/best.pt --stream
 ```
 
 ### Console Output Example:
@@ -227,8 +235,8 @@ ARGUS was benchmarked across a unified, cross-domain surveillance test split (`d
 Benchmark any trained checkpoint across the test split:
 
 ```powershell
-# Evaluate Joint Model Checkpoint
-python evaluate.py --config configs/train_joint.yaml --checkpoint outputs/checkpoints_joint/best.pt --manifest data/test_all.csv
+# Evaluate checkpoint with explicit operating threshold and optional AMP / DataLoader workers
+python evaluate.py --config configs/train_joint.yaml --checkpoint outputs/checkpoints_rlvd/best.pt --manifest data/test_all.csv --threshold 0.5 --num-workers 0
 ```
 
 ---
@@ -321,8 +329,10 @@ ARGUS/
 │   ├── checkpoints/           # best.pt, latest.pt, training_history.json
 │   └── dashboard.html         # Interactive monitoring dashboard
 ├── scripts/                   # Dataset preparation scripts
-├── tests/                     # Test suite (13 passing unit & integration tests)
-│   └── test_argus.py
+├── tests/                     # Test suite (37 passing unit & integration tests)
+│   ├── test_argus.py
+│   ├── test_all_fixes.py
+│   └── test_inference_pipeline.py
 ├── evaluate.py                # Model evaluation CLI
 ├── infer.py                   # Single-clip & streaming inference CLI
 ├── requirements.txt           # Project dependencies
