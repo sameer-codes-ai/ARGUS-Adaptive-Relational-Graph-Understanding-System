@@ -807,3 +807,49 @@ def test_post_merge_regressions_graph_stats_stream_pt_osd_and_bank_mask(tmp_path
     assert torch.equal(model.memory.bank, orig_bank)
     assert torch.equal(model.memory.bank_mask, orig_mask)
 
+
+def test_device_selection_and_xpu_support():
+    """Verify unified CUDA / Intel XPU / CPU device selection, AMP helpers, and XPU forward/backward if present."""
+    import contextlib
+    from argus.device import (
+        amp_context,
+        configure_cpu_threads,
+        make_grad_scaler,
+        select_device,
+        xpu_is_available,
+    )
+
+    assert select_device("cpu") == "cpu"
+    assert select_device("auto") in ("cuda", "xpu", "cpu")
+    with pytest.raises(ValueError):
+        select_device("tpu")
+
+    assert isinstance(amp_context("cpu", enabled=True), contextlib.AbstractContextManager)
+    with amp_context("cpu", enabled=True):
+        pass
+    assert make_grad_scaler("cpu", enabled=True) is None
+    assert make_grad_scaler("xpu", enabled=True, amp_dtype=torch.bfloat16) is None
+    assert configure_cpu_threads() >= 1
+
+    if xpu_is_available():
+        for cfg in (
+            ARGUSConfig(image_size=64, patch_size=16, dim=64, graph_dim=32, temporal_layers=1, heads=4),
+            ARGUSConfig(
+                image_size=64, patch_size=16, dim=64, graph_dim=32, temporal_layers=1, heads=4,
+                use_pretrained_backbone=True, backbone_frozen=False,
+                use_semantic_detector=True, node_visual_dim=16,
+            ),
+        ):
+            model = ARGUS(cfg).to("xpu")
+            model.train()
+            x = torch.rand(2, 4, 3, 64, 64, device="xpu")
+            y = torch.tensor([0.0, 1.0], device="xpu")
+            with amp_context("xpu", enabled=True):
+                out = model(x)
+            loss, _ = anomaly_loss(out.scores.float(), y, valid_mask=out.valid_mask)
+            assert torch.isfinite(loss)
+            loss.backward()
+            pruner_grads = [p.grad.abs().sum().item() for p in model.pruner.score_net.parameters() if p.grad is not None]
+            assert len(pruner_grads) == 4 and sum(pruner_grads) > 0
+
+

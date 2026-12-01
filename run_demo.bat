@@ -8,17 +8,26 @@ echo ==============================================================
 echo.
 cd /d "%~dp0"
 
-if exist ".testdeps" (
-    set "PYTHONPATH=%~dp0.testdeps;%~dp0;%PYTHONPATH%"
-) else (
-    set "PYTHONPATH=%~dp0;%PYTHONPATH%"
-)
-
 set "PYTHON_EXE="
 if exist ".venv\Scripts\python.exe" (
+    set "PYTHONPATH=%~dp0;%PYTHONPATH%"
     ".venv\Scripts\python.exe" -c "import torch" >nul 2>&1
     if not errorlevel 1 (
         set "PYTHON_EXE=.venv\Scripts\python.exe"
+    )
+)
+
+if not defined PYTHON_EXE (
+    if exist ".testdeps" (
+        set "PYTHONPATH=%~dp0.testdeps;%~dp0;%PYTHONPATH%"
+    ) else (
+        set "PYTHONPATH=%~dp0;%PYTHONPATH%"
+    )
+    if exist ".venv\Scripts\python.exe" (
+        ".venv\Scripts\python.exe" -c "import torch" >nul 2>&1
+        if not errorlevel 1 (
+            set "PYTHON_EXE=.venv\Scripts\python.exe"
+        )
     )
 )
 

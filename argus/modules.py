@@ -142,9 +142,13 @@ class TemporalMemory(nn.Module):
             for i in range(b):
                 parts = []
                 if prev_bank is not None and prev_mask is not None:
-                    parts.append(prev_bank[i][prev_mask[i]])
-                parts.append(latest[i][c_mask[i]].detach())
-                combined_i = torch.cat(parts, dim=0)[-self.size:]
+                    p_idx = torch.nonzero(prev_mask[i], as_tuple=False).squeeze(-1).contiguous()
+                    if p_idx.numel() > 0:
+                        parts.append(prev_bank[i].index_select(0, p_idx))
+                c_idx = torch.nonzero(c_mask[i], as_tuple=False).squeeze(-1).contiguous()
+                if c_idx.numel() > 0:
+                    parts.append(latest[i].index_select(0, c_idx).detach())
+                combined_i = torch.cat(parts, dim=0)[-self.size:] if parts else latest.new_zeros((0, d))
                 per_item.append(combined_i)
                 if combined_i.shape[0] > max_len:
                     max_len = combined_i.shape[0]

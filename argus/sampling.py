@@ -97,7 +97,8 @@ class AdaptiveSampler(nn.Module):
         mod_weights = torch.full((b, max_t), 0.5, device=scores.device, dtype=scores.dtype)
         for i in range(b):
             chosen = selected_batches[i]
-            s = scores[i, chosen].float()
+            chosen_idx = torch.as_tensor(chosen, device=scores.device, dtype=torch.long)
+            s = scores[i].index_select(0, chosen_idx).float()
             k = s.shape[0]
             if k == 0:
                 continue

@@ -1,5 +1,4 @@
 import argparse
-import io
 import json
 import os
 from pathlib import Path
@@ -13,6 +12,16 @@ from tqdm import tqdm
 from argus import ARGUS
 from argus.config import ARGUSConfig
 from argus.data import VideoManifest, SyntheticSurveillance
+from argus.device import (
+    amp_context,
+    configure_cpu_threads,
+    default_amp_dtype,
+    device_display_name,
+    device_type_of,
+    make_grad_scaler,
+    select_device,
+    supports_pin_memory,
+)
 from argus.losses import anomaly_loss
 from argus.metrics import binary_metrics
 
@@ -92,6 +101,10 @@ def parse_args():
     parser.add_argument('--max-batches', type=int, default=None, help='Max batches per epoch (for quick debug).')
     parser.add_argument('--val-max-batches', type=int, default=None, help='Max validation batches per epoch (default: full validation set).')
     parser.add_argument('--num-workers', type=int, default=None, help='Number of DataLoader worker processes (default: 0).')
+    parser.add_argument('--device', type=str, default='auto', help="Compute device: 'auto', 'cuda', 'xpu', or 'cpu'.")
+    parser.add_argument('--no-amp', action='store_true', help='Disable automatic mixed precision on CUDA/XPU.')
+    parser.add_argument('--amp-dtype', type=str, default='auto', choices=['auto', 'fp16', 'bf16'], help="AMP dtype on GPU ('auto', 'fp16', or 'bf16').")
+    parser.add_argument('--cpu-threads', type=int, default=None, help='Intra-op CPU thread count (default: physical core count).')
     parser.add_argument('--unsafe-load', action='store_true', help='Allow weights_only=False when loading legacy checkpoints.')
     return parser.parse_args()
 
@@ -140,6 +153,10 @@ def load_config(args) -> dict:
         else train_cfg.get('val_max_batches', None)
     )
     unsafe_load = getattr(args, 'unsafe_load', False)
+    device = getattr(args, 'device', 'auto')
+    no_amp = bool(getattr(args, 'no_amp', False))
+    amp_dtype = getattr(args, 'amp_dtype', 'auto')
+    cpu_threads = getattr(args, 'cpu_threads', None)
 
     return {
         'manifest': manifest,
@@ -166,6 +183,10 @@ def load_config(args) -> dict:
         'max_batches': args.max_batches,
         'val_max_batches': val_max_batches,
         'num_workers': num_workers,
+        'device': device,
+        'no_amp': no_amp,
+        'amp_dtype': amp_dtype,
+        'cpu_threads': cpu_threads,
         'unsafe_load': unsafe_load,
         'model_cfg': model_cfg,
     }
@@ -181,6 +202,7 @@ def create_loader(
     augment=False,
     num_workers=0,
     seed=None,
+    pin_memory=False,
 ):
     if synthetic:
         ds = SyntheticSurveillance(count=48, frames=frames, size=image_size, augment=augment, seed=seed)
@@ -194,7 +216,7 @@ def create_loader(
         batch_size=batch_size,
         shuffle=shuffle,
         num_workers=workers,
-        pin_memory=torch.cuda.is_available(),
+        pin_memory=bool(pin_memory),
         persistent_workers=(workers > 0),
     )
 
@@ -208,7 +230,7 @@ def _masked_clip_scores(scores: torch.Tensor, valid_mask) -> torch.Tensor:
     return torch.where(has_valid, masked, scores.max(dim=1).values)
 
 
-def train_one_epoch(model, dataloader, optimizer, device, smoothness_w, sparsity_w, mil_w, epoch_idx, total_epochs, max_batches=None, scaler=None, use_amp=False):
+def train_one_epoch(model, dataloader, optimizer, device, smoothness_w, sparsity_w, mil_w, epoch_idx, total_epochs, max_batches=None, scaler=None, use_amp=False, amp_dtype=None):
     model.train()
     total_loss, all_preds, all_labels = 0.0, [], []
     batch_count = 0
@@ -226,7 +248,7 @@ def train_one_epoch(model, dataloader, optimizer, device, smoothness_w, sparsity
 
     for frames, y in dataloader:
         frames, y = frames.to(device, non_blocking=True), y.to(device, non_blocking=True)
-        with torch.amp.autocast(device_type=device, enabled=use_amp):
+        with amp_context(device, enabled=use_amp, dtype=amp_dtype):
             out = model(frames)
         valid_mask = getattr(out, "valid_mask", None)
         loss, loss_dict = anomaly_loss(
@@ -298,7 +320,7 @@ def train_one_epoch(model, dataloader, optimizer, device, smoothness_w, sparsity
 
 
 @torch.no_grad()
-def evaluate_epoch(model, dataloader, device, smoothness_w, sparsity_w, mil_w, epoch_idx, total_epochs, max_batches=None, use_amp=False):
+def evaluate_epoch(model, dataloader, device, smoothness_w, sparsity_w, mil_w, epoch_idx, total_epochs, max_batches=None, use_amp=False, amp_dtype=None):
     model.eval()
     total_loss, all_preds, all_labels = 0.0, [], []
     batch_count = 0
@@ -316,7 +338,7 @@ def evaluate_epoch(model, dataloader, device, smoothness_w, sparsity_w, mil_w, e
 
     for frames, y in dataloader:
         frames, y = frames.to(device, non_blocking=True), y.to(device, non_blocking=True)
-        with torch.amp.autocast(device_type=device, enabled=use_amp):
+        with amp_context(device, enabled=use_amp, dtype=amp_dtype):
             out = model(frames)
         valid_mask = getattr(out, "valid_mask", None)
         loss, _ = anomaly_loss(
@@ -365,8 +387,9 @@ def main():
     if not cfg['synthetic'] and not cfg['manifest']:
         raise ValueError("Either --synthetic or a valid --manifest / config train_manifest is required.")
 
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    print(f"Using compute device: {device.upper()}")
+    configure_cpu_threads(cfg['cpu_threads'])
+    device = select_device(cfg['device'])
+    print(f"Using compute device: {device_display_name(device)}")
 
     start_epoch = 1
     best_score = -1.0
@@ -379,9 +402,7 @@ def main():
         if not checkpoint_path.exists():
             raise FileNotFoundError(f"Checkpoint to resume from not found: {checkpoint_path}")
         print(f"[*] Loading checkpoint: {checkpoint_path}")
-        with open(checkpoint_path, 'rb') as f:
-            checkpoint_bytes = io.BytesIO(f.read())
-        checkpoint_data = torch.load(checkpoint_bytes, map_location=device, weights_only=weights_only)
+        checkpoint_data = torch.load(checkpoint_path, map_location=device, weights_only=weights_only)
 
         # Restore architecture config directly from checkpoint if available
         if isinstance(checkpoint_data, dict) and 'config' in checkpoint_data and checkpoint_data['config']:
@@ -460,8 +481,15 @@ def main():
         optimizer, T_max=max(total_epochs, 1), eta_min=1e-6
     )
 
-    use_amp = (device == 'cuda')
-    scaler = torch.amp.GradScaler(enabled=True) if use_amp else None
+    use_amp = (device_type_of(device) in ('cuda', 'xpu')) and (not cfg['no_amp'])
+    amp_dtype_name = cfg.get('amp_dtype', 'auto')
+    if amp_dtype_name == 'fp16':
+        amp_dtype = torch.float16
+    elif amp_dtype_name == 'bf16':
+        amp_dtype = torch.bfloat16
+    else:
+        amp_dtype = default_amp_dtype(device)
+    scaler = make_grad_scaler(device, enabled=use_amp, amp_dtype=amp_dtype)
 
     if cfg['resume'] and not cfg['reset_optimizer'] and isinstance(checkpoint_data, dict):
         opt_restored = False
@@ -494,15 +522,16 @@ def main():
             except Exception as e:
                 print(f"  [!] Note: Reinitialized GradScaler ({e}).")
 
+    pin_mem = supports_pin_memory(device)
     train_loader = create_loader(
         cfg['manifest'], cfg['synthetic'], cfg['frames'], cfg['image_size'],
         cfg['batch_size'], shuffle=True, augment=cfg['augment'],
-        num_workers=cfg['num_workers'], seed=42,
+        num_workers=cfg['num_workers'], seed=42, pin_memory=pin_mem,
     )
     val_loader = create_loader(
         cfg['val_manifest'], cfg['synthetic'], cfg['frames'], cfg['image_size'],
         cfg['batch_size'], shuffle=False, augment=False,
-        num_workers=cfg['num_workers'], seed=1337,
+        num_workers=cfg['num_workers'], seed=1337, pin_memory=pin_mem,
     ) if (cfg['val_manifest'] or cfg['synthetic']) else None
 
     print(f"Dataset: {len(train_loader.dataset)} train clips", end="")
@@ -542,7 +571,7 @@ def main():
         train_loss, train_metrics = train_one_epoch(
             model, train_loader, optimizer, device,
             cfg['smoothness_weight'], cfg['sparsity_weight'], cfg['mil_weight'],
-            epoch, total_epochs, cfg['max_batches'], scaler=scaler, use_amp=use_amp
+            epoch, total_epochs, cfg['max_batches'], scaler=scaler, use_amp=use_amp, amp_dtype=amp_dtype
         )
         scheduler.step()
 
@@ -552,7 +581,7 @@ def main():
             val_loss, val_metrics = evaluate_epoch(
                 model, val_loader, device,
                 cfg['smoothness_weight'], cfg['sparsity_weight'], cfg['mil_weight'],
-                epoch, total_epochs, cfg['val_max_batches'], use_amp=use_amp
+                epoch, total_epochs, cfg['val_max_batches'], use_amp=use_amp, amp_dtype=amp_dtype
             )
 
         epoch_duration = time.perf_counter() - epoch_start

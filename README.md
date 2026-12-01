@@ -1,7 +1,7 @@
 # ARGUS — Adaptive Relational Graph Understanding for Surveillance
 
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.1+-ee4c2c.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-38%20passed-success.svg)](tests/test_all_fixes.py)
+[![Tests](https://img.shields.io/badge/tests-39%20passed-success.svg)](tests/test_all_fixes.py)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](https://www.python.org/)
 
@@ -94,11 +94,14 @@ py -m venv .venv
 # Install dependencies (or editable install with outer-layer & dev extras)
 pip install -r requirements.txt
 # pip install -e ".[outer,dev]"
+
+# Optional: Intel Arc (XPU) acceleration on Intel Core Ultra / Arc GPUs
+# pip install torch torchvision --index-url https://download.pytorch.org/whl/xpu
 ```
 
 ### 2. Run Tests
 
-Verify all 38 unit and integration tests across the complete dual-layer pipeline:
+Verify all 39 unit and integration tests across the complete dual-layer pipeline:
 
 ```powershell
 # Full suite (unit + integration)
@@ -176,12 +179,14 @@ Inference Device: CPU
 
 ## Training
 
+`train.py`, `evaluate.py`, `infer.py`, and `web_demo.py` auto-select `--device auto` (`cuda` -> `xpu` -> `cpu`) and tune CPU intra-op threads to physical cores (`--cpu-threads` to override). On CUDA/Intel Arc XPU, AMP is enabled automatically (`--amp-dtype auto|fp16|bf16`, `--no-amp` to disable).
+
 ### Fast Smoke Test (Synthetic Data)
 
 Verify the complete training loop (including Automatic Mixed Precision and metric logging) in seconds:
 
 ```powershell
-python train.py --synthetic --epochs 1 --batch-size 2 --max-batches 4
+python train.py --synthetic --epochs 1 --batch-size 2 --max-batches 4 --device auto
 ```
 
 ### 1. Baseline Training (Inner Layer Only)
@@ -235,8 +240,8 @@ ARGUS was benchmarked across a unified, cross-domain surveillance test split (`d
 Benchmark any trained checkpoint across the test split:
 
 ```powershell
-# Evaluate checkpoint with explicit operating threshold and optional AMP / DataLoader workers
-python evaluate.py --config configs/train_joint.yaml --checkpoint outputs/checkpoints_rlvd/best.pt --manifest data/test_all.csv --threshold 0.5 --num-workers 0
+# Evaluate checkpoint with explicit operating threshold, device auto-selection (cuda/xpu/cpu), and optional AMP / DataLoader workers
+python evaluate.py --config configs/train_joint.yaml --checkpoint outputs/checkpoints_rlvd/best.pt --manifest data/test_all.csv --device auto --threshold 0.5 --num-workers 0
 ```
 
 ---
@@ -329,7 +334,7 @@ ARGUS/
 │   ├── checkpoints/           # best.pt, latest.pt, training_history.json
 │   └── dashboard.html         # Interactive monitoring dashboard
 ├── scripts/                   # Dataset preparation scripts
-├── tests/                     # Test suite (38 passing unit & integration tests)
+├── tests/                     # Test suite (39 passing unit & integration tests)
 │   ├── test_argus.py
 │   ├── test_all_fixes.py
 │   └── test_inference_pipeline.py

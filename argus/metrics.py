@@ -4,12 +4,12 @@ import numpy as np
 
 def binary_metrics(preds, targets, threshold=0.5):
     if isinstance(preds, torch.Tensor):
-        p = preds.detach().cpu().numpy().reshape(-1).astype(np.float64)
+        p = preds.detach().float().cpu().numpy().reshape(-1).astype(np.float64)
     else:
         p = np.asarray(preds, dtype=np.float64).reshape(-1)
 
     if isinstance(targets, torch.Tensor):
-        y = targets.detach().cpu().numpy().reshape(-1).astype(np.float64)
+        y = targets.detach().float().cpu().numpy().reshape(-1).astype(np.float64)
     else:
         y = np.asarray(targets, dtype=np.float64).reshape(-1)
 

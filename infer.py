@@ -18,6 +18,14 @@ import numpy as np
 from argus import ARGUS, AlertDispatcher, generate_dashboard_html
 from argus.config import ARGUSConfig
 from argus.data import find_frame_files, load_clip_from_path
+from argus.device import (
+    amp_context,
+    configure_cpu_threads,
+    device_display_name,
+    device_type_of,
+    select_device,
+    synchronize_device,
+)
 
 
 def format_duration(seconds: float) -> str:
@@ -133,6 +141,9 @@ def parse_args():
     parser.add_argument('--output-json', type=Path, default=None, help='Path to save inference result JSON.')
     parser.add_argument('--dashboard', type=Path, default=None, help='Optional path to export interactive HTML dashboard.')
     parser.add_argument('--stream', action='store_true', help='Process video sequentially in chunks while preserving FIFO temporal memory.')
+    parser.add_argument('--device', type=str, default='auto', help="Compute device: 'auto', 'cuda', 'xpu', or 'cpu'.")
+    parser.add_argument('--amp', action='store_true', help='Enable AMP autocast on CUDA/XPU.')
+    parser.add_argument('--cpu-threads', type=int, default=None, help='Intra-op CPU thread count (default: physical core count).')
     parser.add_argument('--allow-untrained', action='store_true', help='Allow running with randomly initialized weights if checkpoint is missing.')
     parser.add_argument('--unsafe-load', action='store_true', help='Load checkpoint with weights_only=False (only for trusted files).')
     return parser.parse_args()
@@ -144,8 +155,10 @@ def main():
     if not input_path.exists():
         raise FileNotFoundError(f"Input path not found: {input_path}")
 
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    print(f"Inference Device: {device.upper()}")
+    configure_cpu_threads(args.cpu_threads)
+    device = select_device(args.device)
+    use_amp = bool(args.amp and device_type_of(device) in ('cuda', 'xpu'))
+    print(f"Inference Device: {device_display_name(device)}")
 
     overall_start = time.perf_counter()
 
@@ -197,17 +210,15 @@ def main():
             chunk_batch = chunk.unsqueeze(0).to(device)
             decode_time += time.perf_counter() - t_dec0
 
-            if device == 'cuda':
-                torch.cuda.synchronize()
+            synchronize_device(device)
             t_inf0 = time.perf_counter()
-            with torch.no_grad():
+            with torch.no_grad(), amp_context(device, enabled=use_amp):
                 out = model(chunk_batch, stream=True)
-            if device == 'cuda':
-                torch.cuda.synchronize()
+            synchronize_device(device)
             infer_time += time.perf_counter() - t_inf0
 
             total_frames_processed += int(chunk.shape[0])
-            chunk_scores = out.scores[0].detach().cpu().numpy().tolist()
+            chunk_scores = out.scores[0].detach().float().cpu().numpy().tolist()
             chunk_sampled = (
                 out.sampled_indices[0].cpu().tolist()
                 if isinstance(out.sampled_indices[0], torch.Tensor)
@@ -232,17 +243,15 @@ def main():
 
         # Step 3: Neural reasoning & graph inference
         print(f"[*] [3/3] Running ARGUS adaptive sampling + scene graph reasoning...")
-        if device == 'cuda':
-            torch.cuda.synchronize()
+        synchronize_device(device)
         t2 = time.perf_counter()
-        with torch.no_grad():
+        with torch.no_grad(), amp_context(device, enabled=use_amp):
             out = model(clip_batch, stream=False)
-        if device == 'cuda':
-            torch.cuda.synchronize()
+        synchronize_device(device)
         infer_time = time.perf_counter() - t2
         print(f"[OK] [3/3] Neural inference finished in {format_duration(infer_time)}")
 
-        scores_seq = [float(s) for s in out.scores[0].detach().cpu().numpy().tolist()]
+        scores_seq = [float(s) for s in out.scores[0].detach().float().cpu().numpy().tolist()]
         sampled_indices = (
             out.sampled_indices[0].cpu().tolist()
             if isinstance(out.sampled_indices[0], torch.Tensor)

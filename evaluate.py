@@ -1,5 +1,4 @@
 import argparse
-import io
 import json
 from pathlib import Path
 import time
@@ -10,6 +9,15 @@ from tqdm import tqdm
 from argus import ARGUS
 from argus.config import ARGUSConfig
 from argus.data import VideoManifest, SyntheticSurveillance
+from argus.device import (
+    amp_context,
+    configure_cpu_threads,
+    device_display_name,
+    device_type_of,
+    select_device,
+    supports_pin_memory,
+    synchronize_device,
+)
 from argus.metrics import binary_metrics
 
 
@@ -37,7 +45,9 @@ def parse_args():
     parser.add_argument('--image-size', type=int, default=None, help='Spatial resolution. Auto-detected from checkpoint if not specified.')
     parser.add_argument('--threshold', type=float, default=0.5, help='Classification decision threshold.')
     parser.add_argument('--num-workers', type=int, default=0, help='Number of DataLoader workers (default: 0).')
-    parser.add_argument('--amp', action='store_true', help='Enable AMP autocast during CUDA evaluation.')
+    parser.add_argument('--device', type=str, default='auto', help="Compute device: 'auto', 'cuda', 'xpu', or 'cpu'.")
+    parser.add_argument('--cpu-threads', type=int, default=None, help='Intra-op CPU thread count (default: physical core count).')
+    parser.add_argument('--amp', action='store_true', help='Enable AMP autocast during CUDA/XPU evaluation.')
     parser.add_argument('--unsafe-load', action='store_true', help='Allow weights_only=False when loading legacy checkpoints.')
     parser.add_argument('--output-json', type=Path, default=None, help='Optional path to save metrics JSON.')
     parser.add_argument('--max-samples', type=int, default=None, help='Limit evaluation samples for fast testing.')
@@ -66,15 +76,14 @@ def main():
     if not args.synthetic and not args.manifest:
         raise ValueError("Either --synthetic, --manifest, or a --config containing test_manifest must be specified.")
 
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    print(f"Evaluation compute device: {device.upper()}")
+    configure_cpu_threads(args.cpu_threads)
+    device = select_device(args.device)
+    print(f"Evaluation compute device: {device_display_name(device)}")
 
     if not args.checkpoint.exists():
         raise FileNotFoundError(f"Checkpoint not found: {args.checkpoint}")
 
-    with open(args.checkpoint, 'rb') as f:
-        checkpoint_bytes = io.BytesIO(f.read())
-    state = torch.load(checkpoint_bytes, map_location=device, weights_only=(not args.unsafe_load))
+    state = torch.load(args.checkpoint, map_location=device, weights_only=(not args.unsafe_load))
 
     saved_cfg = state.get('config', {}) if isinstance(state, dict) else {}
     if saved_cfg:
@@ -123,20 +132,19 @@ def main():
         batch_size=batch_size,
         shuffle=False,
         num_workers=workers,
-        pin_memory=torch.cuda.is_available(),
+        pin_memory=supports_pin_memory(device),
         persistent_workers=(workers > 0),
     )
     print(f"Evaluating {total_samples_to_eval} samples...\n")
 
-    use_amp = bool(args.amp and device == 'cuda')
+    use_amp = bool(args.amp and device_type_of(device) in ('cuda', 'xpu'))
 
-    # 1 warmup forward pass so lazy CUDA/cuDNN initialization does not skew latency measurements
+    # 1 warmup forward pass so lazy CUDA/XPU initialization does not skew latency measurements
     with torch.no_grad():
         warmup_clip = torch.zeros(1, frames_per_clip, 3, config.image_size, config.image_size, device=device)
-        with torch.amp.autocast(device_type=device, enabled=use_amp):
+        with amp_context(device, enabled=use_amp):
             _ = model(warmup_clip)
-        if device == 'cuda':
-            torch.cuda.synchronize()
+        synchronize_device(device)
 
     all_scores, all_labels = [], []
     total_time = 0.0
@@ -165,13 +173,11 @@ def main():
             b, t = frames.shape[:2]
             frames = frames.to(device, non_blocking=True)
 
-            if device == 'cuda':
-                torch.cuda.synchronize()
+            synchronize_device(device)
             step_start = time.perf_counter()
-            with torch.amp.autocast(device_type=device, enabled=use_amp):
+            with amp_context(device, enabled=use_amp):
                 out = model(frames)
-            if device == 'cuda':
-                torch.cuda.synchronize()
+            synchronize_device(device)
             step_elapsed = time.perf_counter() - step_start
 
             total_time += step_elapsed

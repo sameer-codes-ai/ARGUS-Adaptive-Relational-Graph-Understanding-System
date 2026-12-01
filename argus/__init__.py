@@ -10,6 +10,16 @@ from .metrics import binary_metrics
 from .data import VideoManifest, SyntheticSurveillance
 from .explain import ExplainabilityEngine
 from .alerts import AlertDispatcher, AlertSeverity, AlertEvent, generate_dashboard_html
+from .device import (
+    select_device,
+    xpu_is_available,
+    synchronize_device,
+    device_display_name,
+    amp_context,
+    make_grad_scaler,
+    supports_pin_memory,
+    configure_cpu_threads,
+)
 
 __all__ = [
     'ARGUSConfig',
@@ -37,4 +47,12 @@ __all__ = [
     'AlertSeverity',
     'AlertEvent',
     'generate_dashboard_html',
+    'select_device',
+    'xpu_is_available',
+    'synchronize_device',
+    'device_display_name',
+    'amp_context',
+    'make_grad_scaler',
+    'supports_pin_memory',
+    'configure_cpu_threads',
 ]

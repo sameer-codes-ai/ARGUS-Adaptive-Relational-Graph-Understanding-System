@@ -75,7 +75,8 @@ def anomaly_loss(
         if valid_mask is not None:
             pair_mask = valid_mask[:, 1:] & valid_mask[:, :-1]
             if pair_mask.any():
-                smooth = (diff[pair_mask] ** 2).mean()
+                pair_f = pair_mask.to(dtype=diff.dtype)
+                smooth = ((diff ** 2) * pair_f).sum() / pair_f.sum().clamp(min=1.0)
             else:
                 smooth = pred_scores.new_tensor(0.0)
         else:
@@ -84,7 +85,11 @@ def anomaly_loss(
         smooth = pred_scores.new_tensor(0.0)
 
     if valid_mask is not None:
-        sparse = pred_scores[valid_mask].mean() if valid_mask.any() else pred_scores.new_tensor(0.0)
+        if valid_mask.any():
+            vm_f = valid_mask.to(dtype=pred_scores.dtype)
+            sparse = (pred_scores * vm_f).sum() / vm_f.sum().clamp(min=1.0)
+        else:
+            sparse = pred_scores.new_tensor(0.0)
     else:
         sparse = pred_scores.mean()
 
@@ -92,11 +97,13 @@ def anomaly_loss(
     abnormal_mask = (targets > 0.5)
     normal_mask = ~abnormal_mask
     if abnormal_mask.any() and normal_mask.any() and mil_weight > 0.0:
-        nm = valid_mask[normal_mask] if valid_mask is not None else None
-        am = valid_mask[abnormal_mask] if valid_mask is not None else None
+        norm_idx = torch.nonzero(normal_mask, as_tuple=False).squeeze(-1).contiguous()
+        abn_idx = torch.nonzero(abnormal_mask, as_tuple=False).squeeze(-1).contiguous()
+        nm = valid_mask.index_select(0, norm_idx) if valid_mask is not None else None
+        am = valid_mask.index_select(0, abn_idx) if valid_mask is not None else None
         mil_loss = mil_ranking_loss(
-            pred_scores[normal_mask],
-            pred_scores[abnormal_mask],
+            pred_scores.index_select(0, norm_idx),
+            pred_scores.index_select(0, abn_idx),
             normal_mask=nm,
             abnormal_mask=am,
         )

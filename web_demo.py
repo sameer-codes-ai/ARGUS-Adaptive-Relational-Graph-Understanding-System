@@ -38,6 +38,7 @@ from argus import ARGUS, AlertDispatcher, AlertEvent
 from argus.alerts import render_dashboard_html
 from argus.config import ARGUSConfig
 from argus.data import load_clip_from_path, find_frame_files
+from argus.device import configure_cpu_threads, device_display_name, select_device, synchronize_device
 
 CLIENT_DISCONNECT_ERRORS = (
     ConnectionResetError,
@@ -61,7 +62,7 @@ DEFAULT_FRAMES = 24
 # Global Model & State
 GLOBAL_MODEL: Optional[ARGUS] = None
 GLOBAL_CONFIG: Optional[ARGUSConfig] = None
-DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
+DEVICE = select_device('auto')
 MODEL_LOCK = threading.Lock()
 STATE_LOCK = threading.Lock()
 GLOBAL_UNTRAINED: bool = False
@@ -643,16 +644,14 @@ def process_video_inference(
                 GLOBAL_MODEL.reset_memory()
             elif hasattr(GLOBAL_MODEL, 'memory') and hasattr(GLOBAL_MODEL.memory, 'reset'):
                 GLOBAL_MODEL.memory.reset()
-        if DEVICE == 'cuda':
-            torch.cuda.synchronize()
+        synchronize_device(DEVICE)
         t_inf0 = time.perf_counter()
         with torch.no_grad():
             out = GLOBAL_MODEL(clip_batch, stream=stream)
-        if DEVICE == 'cuda':
-            torch.cuda.synchronize()
+        synchronize_device(DEVICE)
         infer_time_ms = (time.perf_counter() - t_inf0) * 1000.0
 
-    scores = [float(s) for s in out.scores[0].detach().cpu().numpy().tolist()]
+    scores = [float(s) for s in out.scores[0].detach().float().cpu().numpy().tolist()]
     sampled_indices = (
         out.sampled_indices[0].cpu().tolist()
         if isinstance(out.sampled_indices[0], torch.Tensor)
@@ -1164,16 +1163,20 @@ class ARGUSWebHandler(BaseHTTPRequestHandler):
 
 
 def main():
-    global CORS_ORIGIN
+    global CORS_ORIGIN, DEVICE
     parser = argparse.ArgumentParser(description="Run ARGUS Live Web Demo.")
     parser.add_argument('--port', type=int, default=7860, help='Web server port (default: 7860).')
     parser.add_argument('--host', type=str, default='127.0.0.1', help='Server bind host (default: 127.0.0.1).')
     parser.add_argument('--checkpoint', type=Path, default=Path('outputs/checkpoints_rlvd/best.pt'), help='Model checkpoint.')
+    parser.add_argument('--device', type=str, default='auto', help="Compute device: 'auto', 'cuda', 'xpu', or 'cpu'.")
+    parser.add_argument('--cpu-threads', type=int, default=None, help='Intra-op CPU thread count (default: physical core count).')
     parser.add_argument('--allow-untrained', action='store_true', help='Allow running with random weights if checkpoint is missing.')
     parser.add_argument('--unsafe-load', action='store_true', help='Load checkpoint with weights_only=False (only for trusted files).')
     parser.add_argument('--cors-origin', type=str, default='', help='Optional Access-Control-Allow-Origin value (default: same-origin only).')
     args = parser.parse_args()
 
+    configure_cpu_threads(args.cpu_threads)
+    DEVICE = select_device(args.device)
     CORS_ORIGIN = args.cors_origin.strip()
 
     # Preload PyTorch model
@@ -1191,7 +1194,7 @@ def main():
     print(f"  Local Access:      http://127.0.0.1:{args.port}")
     print(f"  Bind Address:      http://{args.host}:{args.port}")
     print(f"  Active Model:      {GLOBAL_MODEL_LABEL}")
-    print(f"  Device Compute:    {DEVICE.upper()}")
+    print(f"  Device Compute:    {device_display_name(DEVICE)}")
     print("=" * 66)
     print("  Server is non-blocking & multi-threaded. Press Ctrl+C to terminate.\n")
 

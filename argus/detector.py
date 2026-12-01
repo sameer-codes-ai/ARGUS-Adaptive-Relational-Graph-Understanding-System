@@ -14,6 +14,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .device import is_any_autocast_enabled
+
 logger = logging.getLogger(__name__)
 
 
@@ -95,9 +97,7 @@ class RoIFeatureExtractor(nn.Module):
 
         # Align dtype if called outside autocast with half/bf16 feature maps
         proj_dtype = self.proj[0].weight.dtype
-        if pooled.dtype != proj_dtype and not (
-            torch.is_autocast_enabled("cuda") or torch.is_autocast_enabled("cpu")
-        ):
+        if pooled.dtype != proj_dtype and not is_any_autocast_enabled():
             pooled = pooled.to(dtype=proj_dtype)
 
         return self.proj(pooled)  # (N, out_dim)
@@ -168,10 +168,9 @@ class SemanticDetector(nn.Module):
     def _map_semantic_types(self, cids: torch.Tensor) -> torch.Tensor:
         lut = self._semantic_lut.to(device=cids.device)
         valid = (cids >= 0) & (cids < lut.numel())
-        sem = torch.full_like(cids, 2, dtype=torch.long)
-        if valid.any():
-            sem[valid] = lut[cids[valid]]
-        return sem
+        safe_cids = cids.clamp(0, lut.numel() - 1).contiguous()
+        fallback = torch.full_like(cids, 2, dtype=torch.long)
+        return torch.where(valid, lut.index_select(0, safe_cids), fallback)
 
     @torch.no_grad()
     def forward(self, frame: torch.Tensor) -> DetectionResult:
@@ -204,7 +203,12 @@ class SemanticDetector(nn.Module):
         if pad_h > 0 or pad_w > 0:
             imgs = F.pad(imgs, (0, pad_w, 0, pad_h), value=0.0)
 
-        results = self.yolo(imgs, verbose=False, conf=self.confidence)
+        if frames.device.type == "xpu":
+            # Ultralytics NMS/postprocessing triggers Level-Zero context loss on XPU;
+            # run YOLO on CPU and move the tiny box tensors back to XPU.
+            results = self.yolo(imgs.detach().cpu(), verbose=False, conf=self.confidence, device="cpu")
+        else:
+            results = self.yolo(imgs, verbose=False, conf=self.confidence)
         outputs: List[DetectionResult] = []
 
         for i in range(n):
@@ -229,16 +233,18 @@ class SemanticDetector(nn.Module):
                 outputs.append(self._empty(frames.device))
                 continue
 
-            boxes_norm = boxes_norm[valid_box]
-            scores = scores[valid_box]
-            cids = cids[valid_box]
+            valid_idx = torch.nonzero(valid_box, as_tuple=False).squeeze(-1).contiguous()
+            boxes_norm = boxes_norm.index_select(0, valid_idx)
+            scores = scores.index_select(0, valid_idx)
+            cids = cids.index_select(0, valid_idx)
             sem = self._map_semantic_types(cids)
 
             if len(boxes_norm) > self.max_objects:
-                topk = scores.topk(self.max_objects).indices
-                boxes_norm, scores, cids, sem = (
-                    boxes_norm[topk], scores[topk], cids[topk], sem[topk]
-                )
+                topk = scores.topk(self.max_objects).indices.contiguous()
+                boxes_norm = boxes_norm.index_select(0, topk)
+                scores = scores.index_select(0, topk)
+                cids = cids.index_select(0, topk)
+                sem = sem.index_select(0, topk)
 
             outputs.append(DetectionResult(
                 boxes=boxes_norm,

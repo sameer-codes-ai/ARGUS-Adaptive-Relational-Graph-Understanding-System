@@ -52,7 +52,7 @@ class GridDetector:
 
         k = min(self.max_objects, all_boxes.shape[0])
         _, topk_idx = torch.topk(scores, k=k, dim=1)  # (B, k)
-        return all_boxes[topk_idx].to(dtype=torch.float32)
+        return all_boxes.index_select(0, topk_idx.reshape(-1).contiguous()).view(b, k, 4).to(dtype=torch.float32)
 
     @torch.no_grad()
     def __call__(self, frame: torch.Tensor) -> torch.Tensor:
@@ -152,7 +152,8 @@ class DynamicSceneGraphBuilder:
             p_val = prev_state["persist"]  # type: ignore[assignment]
             mat = torch.zeros((n_prev, n_prev), device=device, dtype=torch.float32)
             if p_src.numel() > 0:
-                mat[p_src.to(device), p_dst.to(device)] = p_val.to(device=device, dtype=torch.float32)
+                flat_idx = p_src.to(device).contiguous() * n_prev + p_dst.to(device).contiguous()
+                mat.view(-1).scatter_(0, flat_idx, p_val.to(device=device, dtype=torch.float32))
             return mat
 
         if prev_boxes is not None and prev_boxes.shape[0] > 0:
@@ -246,9 +247,13 @@ class DynamicSceneGraphBuilder:
             prev_b = prev_boxes.to(device=device, dtype=torch.float32)
             prev_centers = (prev_b[:, :2] + prev_b[:, 2:]) / 2.0
             dt_scale = float(max(1, int(dt)))
-            velocity[valid_match] = (
-                centers[valid_match] - prev_centers[matched_prev[valid_match]]
-            ) / dt_scale
+            safe_idx = matched_prev.clamp(min=0).contiguous()
+            matched_centers = prev_centers.index_select(0, safe_idx)
+            velocity = torch.where(
+                valid_match.unsqueeze(-1),
+                (centers - matched_centers) / dt_scale,
+                velocity,
+            )
 
         # Build node features
         if use_sem_attrs and sem_types is not None:
@@ -271,11 +276,11 @@ class DynamicSceneGraphBuilder:
         prev_persist_mat = self._infer_prev_persist_matrix(prev_boxes, prev_state, device)
 
         if edge_idx.shape[0] > 0:
-            src = edge_idx[:, 0]
-            dst = edge_idx[:, 1]
-            d = dist_mat[src, dst]
-            bi = boxes[src]
-            bj = boxes[dst]
+            src = edge_idx[:, 0].contiguous()
+            dst = edge_idx[:, 1].contiguous()
+            d = dist_mat.reshape(-1).index_select(0, src * n + dst)
+            bi = boxes.index_select(0, src)
+            bj = boxes.index_select(0, dst)
             ix1 = torch.maximum(bi[:, 0], bj[:, 0])
             iy1 = torch.maximum(bi[:, 1], bj[:, 1])
             ix2 = torch.minimum(bi[:, 2], bj[:, 2])
@@ -285,21 +290,24 @@ class DynamicSceneGraphBuilder:
             area_j = (bj[:, 2] - bj[:, 0]).clamp(min=0.0) * (bj[:, 3] - bj[:, 1]).clamp(min=0.0)
             union = area_i + area_j - inter + 1e-6
             iou = inter / union
-            rel_vel = torch.linalg.norm(velocity[src] - velocity[dst], dim=-1)
+            rel_vel = torch.linalg.norm(velocity.index_select(0, src) - velocity.index_select(0, dst), dim=-1)
 
             persist = torch.ones(src.shape[0], device=device, dtype=torch.float32)
             if prev_persist_mat is not None:
-                ps = matched_prev[src]
-                pd = matched_prev[dst]
+                ps = matched_prev.index_select(0, src)
+                pd = matched_prev.index_select(0, dst)
                 both = (ps >= 0) & (pd >= 0)
                 if both.any():
-                    prev_p = prev_persist_mat[ps[both], pd[both]]
-                    persist[both] = (prev_p + 1.0).clamp(max=16.0)
+                    n_prev = prev_persist_mat.shape[0]
+                    prev_p = prev_persist_mat.reshape(-1).index_select(
+                        0, ps.clamp(min=0) * n_prev + pd.clamp(min=0)
+                    )
+                    persist = torch.where(both, (prev_p + 1.0).clamp(max=16.0), persist)
 
             if use_sem_attrs and sem_types is not None:
                 sem_t = sem_types.to(device=device).long()
-                ti = sem_t[src]
-                tj = sem_t[dst]
+                ti = sem_t.index_select(0, src)
+                tj = sem_t.index_select(0, dst)
                 is_p2p = ((ti == 0) & (tj == 0)).float()
                 is_p2o = (((ti == 0) & (tj != 0)) | ((ti != 0) & (tj == 0))).float()
                 is_o2o = ((ti != 0) & (tj != 0)).float()
@@ -317,8 +325,10 @@ class DynamicSceneGraphBuilder:
                 ps = matched_prev
                 valid_self = ps >= 0
                 if valid_self.any():
-                    prev_p = prev_persist_mat[ps[valid_self], ps[valid_self]]
-                    persist[valid_self] = (prev_p + 1.0).clamp(max=16.0)
+                    n_prev = prev_persist_mat.shape[0]
+                    diag_idx = ps.clamp(min=0) * n_prev + ps.clamp(min=0)
+                    prev_p = prev_persist_mat.reshape(-1).index_select(0, diag_idx)
+                    persist = torch.where(valid_self, (prev_p + 1.0).clamp(max=16.0), persist)
 
             if use_sem_attrs and sem_types is not None:
                 sem_t = sem_types.to(device=device).long()
@@ -364,6 +374,8 @@ class EdgeGAT(nn.Module):
             return proj_out + h_res.to(dtype=proj_out.dtype)
 
         src, dst = edges
+        src = src.contiguous()
+        dst = dst.contiguous()
         num_edges = src.shape[0]
         if num_edges == 0:
             proj_out = self.out_proj(h_res)
@@ -371,8 +383,8 @@ class EdgeGAT(nn.Module):
 
         e_feat = self.edge_proj(edge_attr.to(dtype=h.dtype)).view(-1, self.heads, self.head_dim)
 
-        h_src = h[src]
-        h_dst = h[dst]
+        h_src = h.index_select(0, src)
+        h_dst = h.index_select(0, dst)
         combined = torch.cat([h_src, h_dst, e_feat.to(dtype=h.dtype)], dim=-1)
         logits = (combined * self.attn.unsqueeze(0).to(dtype=combined.dtype)).sum(dim=-1)
         logits = F.leaky_relu(logits, 0.2)
@@ -383,13 +395,13 @@ class EdgeGAT(nn.Module):
         max_logits.scatter_reduce_(0, dst.unsqueeze(-1).expand_as(logits_f32), logits_f32, reduce='amax', include_self=True)
         max_logits = max_logits.clamp(min=-1e4)
 
-        exp_logits = torch.exp((logits_f32 - max_logits[dst]).clamp(max=80.0))
+        exp_logits = torch.exp((logits_f32 - max_logits.index_select(0, dst)).clamp(max=80.0))
 
         sum_exp = torch.zeros(n, self.heads, device=x.device, dtype=torch.float32)
         sum_exp.scatter_add_(0, dst.unsqueeze(-1).expand_as(exp_logits), exp_logits)
         sum_exp = sum_exp.clamp(min=1e-6)
 
-        alpha = (exp_logits / sum_exp[dst]).to(dtype=h.dtype).unsqueeze(-1)
+        alpha = (exp_logits / sum_exp.index_select(0, dst)).to(dtype=h.dtype).unsqueeze(-1)
 
         msg = (h_src + e_feat.to(dtype=h.dtype)) * alpha
         out = torch.zeros_like(h, dtype=msg.dtype)
@@ -400,7 +412,7 @@ class EdgeGAT(nn.Module):
         incoming_count.scatter_add_(0, dst, torch.ones(num_edges, device=x.device, dtype=torch.float32))
         isolated = (incoming_count == 0)
         if isolated.any():
-            out[isolated] = h[isolated].to(dtype=out.dtype)
+            out = torch.where(isolated.view(n, 1, 1), h.to(dtype=out.dtype), out)
 
         out_flat = out.reshape(n, out_dim)
         proj_out = self.out_proj(out_flat)
