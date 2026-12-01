@@ -90,6 +90,9 @@ def parse_args():
     parser.add_argument('--reset-epoch', action='store_true', help='Reset starting epoch number to 1 even when resuming weights.')
     parser.add_argument('--output-dir', type=Path, help='Output directory for checkpoints.')
     parser.add_argument('--max-batches', type=int, default=None, help='Max batches per epoch (for quick debug).')
+    parser.add_argument('--val-max-batches', type=int, default=None, help='Max validation batches per epoch (default: full validation set).')
+    parser.add_argument('--num-workers', type=int, default=None, help='Number of DataLoader worker processes (default: 0).')
+    parser.add_argument('--unsafe-load', action='store_true', help='Allow weights_only=False when loading legacy checkpoints.')
     return parser.parse_args()
 
 
@@ -103,17 +106,21 @@ def load_config(args) -> dict:
     model_cfg = config.get('model', {})
     train_cfg = config.get('training', {})
 
-    # CLI overrides
-    manifest = args.manifest or data_cfg.get('train_manifest')
-    val_manifest = args.val_manifest or data_cfg.get('val_manifest')
-    frames = args.frames or data_cfg.get('frames', 16)
-    image_size = args.image_size or model_cfg.get('image_size', 96)
+    # CLI overrides (use explicit `is not None` so 0 / 0.0 values are preserved)
+    manifest = args.manifest if args.manifest is not None else data_cfg.get('train_manifest')
+    val_manifest = args.val_manifest if args.val_manifest is not None else data_cfg.get('val_manifest')
+    frames = args.frames if args.frames is not None else data_cfg.get('frames', 16)
+    image_size = (
+        args.image_size
+        if args.image_size is not None
+        else data_cfg.get('image_size', model_cfg.get('image_size', 96))
+    )
 
-    epochs = args.epochs or train_cfg.get('epochs', 10)
-    batch_size = args.batch_size or train_cfg.get('batch_size', 4)
-    lr = args.lr or train_cfg.get('lr', 1e-4)
-    backbone_lr = args.backbone_lr or train_cfg.get('backbone_lr', None)
-    weight_decay = args.weight_decay or train_cfg.get('weight_decay', 1e-4)
+    epochs = args.epochs if args.epochs is not None else train_cfg.get('epochs', 10)
+    batch_size = args.batch_size if args.batch_size is not None else train_cfg.get('batch_size', 4)
+    lr = args.lr if args.lr is not None else train_cfg.get('lr', 1e-4)
+    backbone_lr = args.backbone_lr if args.backbone_lr is not None else train_cfg.get('backbone_lr', None)
+    weight_decay = args.weight_decay if args.weight_decay is not None else train_cfg.get('weight_decay', 1e-4)
     smoothness_weight = train_cfg.get('smoothness_weight', 0.1)
     sparsity_weight = train_cfg.get('sparsity_weight', 0.01)
     mil_weight = args.mil_weight if args.mil_weight is not None else train_cfg.get('mil_weight', 0.5)
@@ -121,7 +128,18 @@ def load_config(args) -> dict:
     unfreeze_backbone = args.unfreeze_backbone or train_cfg.get('unfreeze_backbone', False)
     start_epoch = args.start_epoch if args.start_epoch is not None else train_cfg.get('start_epoch', None)
     reset_epoch = args.reset_epoch or train_cfg.get('reset_epoch', False)
-    output_dir = args.output_dir or Path(train_cfg.get('output_dir', 'outputs/checkpoints'))
+    output_dir = (
+        args.output_dir
+        if args.output_dir is not None
+        else Path(train_cfg.get('output_dir', 'outputs/checkpoints'))
+    )
+    num_workers = args.num_workers if args.num_workers is not None else train_cfg.get('num_workers', 0)
+    val_max_batches = (
+        args.val_max_batches
+        if args.val_max_batches is not None
+        else train_cfg.get('val_max_batches', None)
+    )
+    unsafe_load = getattr(args, 'unsafe_load', False)
 
     return {
         'manifest': manifest,
@@ -146,18 +164,48 @@ def load_config(args) -> dict:
         'reset_epoch': reset_epoch,
         'output_dir': output_dir,
         'max_batches': args.max_batches,
+        'val_max_batches': val_max_batches,
+        'num_workers': num_workers,
+        'unsafe_load': unsafe_load,
         'model_cfg': model_cfg,
     }
 
 
-def create_loader(manifest_path, synthetic, frames, image_size, batch_size, shuffle=True, augment=False):
+def create_loader(
+    manifest_path,
+    synthetic,
+    frames,
+    image_size,
+    batch_size,
+    shuffle=True,
+    augment=False,
+    num_workers=0,
+    seed=None,
+):
     if synthetic:
-        ds = SyntheticSurveillance(count=48, frames=frames, size=image_size, augment=augment)
+        ds = SyntheticSurveillance(count=48, frames=frames, size=image_size, augment=augment, seed=seed)
     elif manifest_path:
         ds = VideoManifest(manifest_path, frames=frames, image_size=image_size, augment=augment)
     else:
         return None
-    return DataLoader(ds, batch_size=batch_size, shuffle=shuffle, num_workers=0)
+    workers = max(0, int(num_workers))
+    return DataLoader(
+        ds,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=workers,
+        pin_memory=torch.cuda.is_available(),
+        persistent_workers=(workers > 0),
+    )
+
+
+def _masked_clip_scores(scores: torch.Tensor, valid_mask) -> torch.Tensor:
+    if valid_mask is None:
+        return scores.max(dim=1).values
+    mask = valid_mask.to(device=scores.device, dtype=torch.bool)
+    has_valid = mask.any(dim=1)
+    masked = scores.masked_fill(~mask, -1.0).max(dim=1).values
+    return torch.where(has_valid, masked, scores.max(dim=1).values)
 
 
 def train_one_epoch(model, dataloader, optimizer, device, smoothness_w, sparsity_w, mil_w, epoch_idx, total_epochs, max_batches=None, scaler=None, use_amp=False):
@@ -177,17 +225,28 @@ def train_one_epoch(model, dataloader, optimizer, device, smoothness_w, sparsity
     epoch_start = time.perf_counter()
 
     for frames, y in dataloader:
-        frames, y = frames.to(device), y.to(device)
+        frames, y = frames.to(device, non_blocking=True), y.to(device, non_blocking=True)
         with torch.amp.autocast(device_type=device, enabled=use_amp):
             out = model(frames)
+        valid_mask = getattr(out, "valid_mask", None)
         loss, loss_dict = anomaly_loss(
             out.scores.float(), y,
             smoothness_weight=smoothness_w,
             sparsity_weight=sparsity_w,
-            mil_weight=mil_w
+            mil_weight=mil_w,
+            valid_mask=valid_mask,
         )
 
-        optimizer.zero_grad()
+        if not torch.isfinite(loss):
+            print(f"\n[!] Warning: non-finite loss ({loss.item()}) at epoch {epoch_idx}, skipping step.")
+            optimizer.zero_grad(set_to_none=True)
+            batch_count += 1
+            pbar.update(1)
+            if max_batches and batch_count >= max_batches:
+                break
+            continue
+
+        optimizer.zero_grad(set_to_none=True)
         if scaler is not None:
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
@@ -200,12 +259,12 @@ def train_one_epoch(model, dataloader, optimizer, device, smoothness_w, sparsity
             optimizer.step()
 
         total_loss += loss.item()
-        preds = out.scores.max(dim=1).values.detach()
+        preds = _masked_clip_scores(out.scores.detach(), valid_mask)
         all_preds.append(preds)
         all_labels.append(y.detach())
 
         batch_count += 1
-        current_avg_loss = total_loss / batch_count
+        current_avg_loss = total_loss / max(len(all_preds), 1)
 
         pred_bin = (preds >= 0.5).long()
         batch_acc = (pred_bin == y.long()).float().mean().item()
@@ -226,7 +285,13 @@ def train_one_epoch(model, dataloader, optimizer, device, smoothness_w, sparsity
 
     pbar.close()
     elapsed = time.perf_counter() - epoch_start
-    avg_loss = total_loss / max(batch_count, 1)
+    if not all_preds:
+        return float('nan'), {
+            'accuracy': 0.0, 'precision': 0.0, 'recall': 0.0,
+            'f1': 0.0, 'auc_roc': 0.5, 'average_precision': 0.0,
+            'epoch_time_s': elapsed,
+        }
+    avg_loss = total_loss / len(all_preds)
     metrics = binary_metrics(torch.cat(all_preds), torch.cat(all_labels))
     metrics['epoch_time_s'] = elapsed
     return avg_loss, metrics
@@ -250,23 +315,26 @@ def evaluate_epoch(model, dataloader, device, smoothness_w, sparsity_w, mil_w, e
     eval_start = time.perf_counter()
 
     for frames, y in dataloader:
-        frames, y = frames.to(device), y.to(device)
+        frames, y = frames.to(device, non_blocking=True), y.to(device, non_blocking=True)
         with torch.amp.autocast(device_type=device, enabled=use_amp):
             out = model(frames)
+        valid_mask = getattr(out, "valid_mask", None)
         loss, _ = anomaly_loss(
             out.scores.float(), y,
             smoothness_weight=smoothness_w,
             sparsity_weight=sparsity_w,
-            mil_weight=mil_w
+            mil_weight=mil_w,
+            valid_mask=valid_mask,
         )
 
-        total_loss += loss.item()
-        preds = out.scores.max(dim=1).values.detach()
+        if torch.isfinite(loss):
+            total_loss += loss.item()
+        preds = _masked_clip_scores(out.scores.detach(), valid_mask)
         all_preds.append(preds)
         all_labels.append(y.detach())
 
         batch_count += 1
-        current_avg_loss = total_loss / batch_count
+        current_avg_loss = total_loss / max(batch_count, 1)
 
         pbar.set_postfix({
             'val_loss': f"{current_avg_loss:.4f}",
@@ -278,6 +346,12 @@ def evaluate_epoch(model, dataloader, device, smoothness_w, sparsity_w, mil_w, e
 
     pbar.close()
     elapsed = time.perf_counter() - eval_start
+    if not all_preds:
+        return float('nan'), {
+            'accuracy': 0.0, 'precision': 0.0, 'recall': 0.0,
+            'f1': 0.0, 'auc_roc': 0.5, 'average_precision': 0.0,
+            'val_time_s': elapsed,
+        }
     avg_loss = total_loss / max(batch_count, 1)
     metrics = binary_metrics(torch.cat(all_preds), torch.cat(all_labels))
     metrics['val_time_s'] = elapsed
@@ -296,7 +370,9 @@ def main():
 
     start_epoch = 1
     best_score = -1.0
+    best_auc = -1.0
     checkpoint_data = None
+    weights_only = not cfg.get('unsafe_load', False)
 
     if cfg['resume']:
         checkpoint_path = Path(cfg['resume'])
@@ -305,13 +381,13 @@ def main():
         print(f"[*] Loading checkpoint: {checkpoint_path}")
         with open(checkpoint_path, 'rb') as f:
             checkpoint_bytes = io.BytesIO(f.read())
-        checkpoint_data = torch.load(checkpoint_bytes, map_location=device, weights_only=False)
+        checkpoint_data = torch.load(checkpoint_bytes, map_location=device, weights_only=weights_only)
 
         # Restore architecture config directly from checkpoint if available
         if isinstance(checkpoint_data, dict) and 'config' in checkpoint_data and checkpoint_data['config']:
             model_config = ARGUSConfig.from_dict(checkpoint_data['config'])
             # If CLI image_size was explicitly passed, override resolution
-            if args.image_size:
+            if args.image_size is not None:
                 model_config.image_size = args.image_size
             else:
                 cfg['image_size'] = model_config.image_size
@@ -329,7 +405,7 @@ def main():
     if cfg.get('pretrained') and Path(cfg['pretrained']).exists():
         pre_path = Path(cfg['pretrained'])
         print(f"Loading pre-trained weights from: {pre_path}")
-        pre_data = torch.load(pre_path, map_location='cpu', weights_only=False)
+        pre_data = torch.load(pre_path, map_location='cpu', weights_only=weights_only)
         pre_state = pre_data['model'] if (isinstance(pre_data, dict) and 'model' in pre_data) else pre_data
         model_state = model.state_dict()
         matching = {k: v for k, v in pre_state.items() if k in model_state and model_state[k].shape == v.shape}
@@ -346,9 +422,14 @@ def main():
                 start_epoch = cfg['start_epoch']
             else:
                 start_epoch = ckpt_epoch + 1
-            prev_metrics = checkpoint_data.get('val_metrics') or checkpoint_data.get('train_metrics')
-            if prev_metrics and 'f1' in prev_metrics:
-                best_score = prev_metrics['f1']
+            if checkpoint_data.get('best_score') is not None:
+                best_score = float(checkpoint_data['best_score'])
+                best_auc = float(checkpoint_data.get('best_auc') or 0.0)
+            else:
+                prev_metrics = checkpoint_data.get('val_metrics') or checkpoint_data.get('train_metrics')
+                if prev_metrics and 'f1' in prev_metrics:
+                    best_score = float(prev_metrics['f1'])
+                    best_auc = float(prev_metrics.get('auc_roc', 0.0))
             print(f"  [OK] Successfully loaded weights (Checkpoint Epoch: {ckpt_epoch} | Resuming as Epoch {start_epoch} | Best F1: {best_score:.4f})")
         else:
             model.load_state_dict(checkpoint_data)
@@ -374,35 +455,55 @@ def main():
         trainable_params = [p for p in model.parameters() if p.requires_grad]
         optimizer = torch.optim.AdamW(trainable_params, lr=cfg['lr'], weight_decay=cfg['weight_decay'])
 
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg['epochs'], eta_min=1e-6)
+    total_epochs = start_epoch + cfg['epochs'] - 1
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(total_epochs, 1), eta_min=1e-6
+    )
 
     use_amp = (device == 'cuda')
     scaler = torch.amp.GradScaler(enabled=True) if use_amp else None
 
-    if cfg['resume'] and not cfg['reset_optimizer']:
-        if isinstance(checkpoint_data, dict) and 'optimizer' in checkpoint_data:
-            try:
-                optimizer.load_state_dict(checkpoint_data['optimizer'])
-                print("  [OK] Restored optimizer state from checkpoint.")
-            except Exception as e:
-                print(f"  [!] Note: Reinitialized optimizer ({e}).")
-        if isinstance(checkpoint_data, dict) and 'scheduler' in checkpoint_data:
+    if cfg['resume'] and not cfg['reset_optimizer'] and isinstance(checkpoint_data, dict):
+        opt_restored = False
+        if 'optimizer' in checkpoint_data:
+            ckpt_opt = checkpoint_data['optimizer']
+            ckpt_groups = ckpt_opt.get('param_groups', []) if isinstance(ckpt_opt, dict) else []
+            if len(ckpt_groups) != len(optimizer.param_groups):
+                print(
+                    f"  [!] Note: Optimizer param-group count changed ({len(ckpt_groups)} -> {len(optimizer.param_groups)}); "
+                    "reinitializing optimizer and scheduler."
+                )
+            else:
+                try:
+                    optimizer.load_state_dict(ckpt_opt)
+                    opt_restored = True
+                    print("  [OK] Restored optimizer state from checkpoint.")
+                except Exception as e:
+                    print(f"  [!] Note: Reinitialized optimizer ({e}).")
+        if opt_restored and 'scheduler' in checkpoint_data:
             try:
                 scheduler.load_state_dict(checkpoint_data['scheduler'])
-                print("  [OK] Restored scheduler state from checkpoint.")
+                scheduler.T_max = max(total_epochs, 1)
+                print(f"  [OK] Restored scheduler state from checkpoint (T_max={scheduler.T_max}).")
             except Exception as e:
                 print(f"  [!] Note: Reinitialized scheduler ({e}).")
+        if scaler is not None and checkpoint_data.get('scaler') is not None:
+            try:
+                scaler.load_state_dict(checkpoint_data['scaler'])
+                print("  [OK] Restored GradScaler state from checkpoint.")
+            except Exception as e:
+                print(f"  [!] Note: Reinitialized GradScaler ({e}).")
 
     train_loader = create_loader(
         cfg['manifest'], cfg['synthetic'], cfg['frames'], cfg['image_size'],
-        cfg['batch_size'], shuffle=True, augment=cfg['augment']
+        cfg['batch_size'], shuffle=True, augment=cfg['augment'],
+        num_workers=cfg['num_workers'], seed=42,
     )
     val_loader = create_loader(
         cfg['val_manifest'], cfg['synthetic'], cfg['frames'], cfg['image_size'],
-        cfg['batch_size'], shuffle=False, augment=False
+        cfg['batch_size'], shuffle=False, augment=False,
+        num_workers=cfg['num_workers'], seed=1337,
     ) if (cfg['val_manifest'] or cfg['synthetic']) else None
-
-    total_epochs = start_epoch + cfg['epochs'] - 1
 
     print(f"Dataset: {len(train_loader.dataset)} train clips", end="")
     if val_loader:
@@ -451,7 +552,7 @@ def main():
             val_loss, val_metrics = evaluate_epoch(
                 model, val_loader, device,
                 cfg['smoothness_weight'], cfg['sparsity_weight'], cfg['mil_weight'],
-                epoch, total_epochs, cfg['max_batches'], use_amp=use_amp
+                epoch, total_epochs, cfg['val_max_batches'], use_amp=use_amp
             )
 
         epoch_duration = time.perf_counter() - epoch_start
@@ -472,14 +573,26 @@ def main():
         status_line += f"  [{format_duration(epoch_duration)} / ETA: {format_duration(estimated_remaining_time)}]"
         print(status_line)
 
-        current_score = val_metrics['f1'] if val_metrics and not (val_metrics['f1'] != val_metrics['f1']) else train_metrics['f1']
-        is_best = current_score >= best_score
+        active_metrics = (
+            val_metrics
+            if val_metrics and not (val_metrics['f1'] != val_metrics['f1'])
+            else train_metrics
+        )
+        current_score = float(active_metrics['f1'])
+        current_auc = float(active_metrics.get('auc_roc', 0.0))
+        is_best = (current_score, current_auc) > (best_score, best_auc)
+
+        next_best_score = current_score if is_best else best_score
+        next_best_auc = current_auc if is_best else best_auc
 
         checkpoint = {
             'epoch': epoch,
             'model': model.state_dict(),
             'optimizer': optimizer.state_dict(),
             'scheduler': scheduler.state_dict(),
+            'scaler': scaler.state_dict() if scaler is not None else None,
+            'best_score': next_best_score,
+            'best_auc': next_best_auc,
             'config': model_config.to_dict(),
             'train_metrics': train_metrics,
             'val_metrics': val_metrics,
@@ -487,9 +600,10 @@ def main():
 
         safe_torch_save(checkpoint, output_dir / 'latest.pt')
         if is_best:
-            best_score = current_score
+            best_score = next_best_score
+            best_auc = next_best_auc
             safe_torch_save(checkpoint, output_dir / 'best.pt')
-            print(f"  [*] New best checkpoint saved! (Score: {best_score:.4f})")
+            print(f"  [*] New best checkpoint saved! (Score: {best_score:.4f}, AUC: {best_auc:.4f})")
 
         new_entry = {
             'epoch': epoch,

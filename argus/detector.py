@@ -8,10 +8,13 @@ Implements Module 3 of the ARGUS research design:
 """
 
 from __future__ import annotations
-from typing import Optional, Tuple
+import logging
+from typing import List, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+logger = logging.getLogger(__name__)
 
 
 # ── COCO Class to ARGUS Semantic Type Mapping ──────────────────────────
@@ -76,27 +79,37 @@ class RoIFeatureExtractor(nn.Module):
 
         n = boxes.shape[0]
         if n == 0:
-            return torch.zeros((0, self.out_dim), device=feature_map.device)
+            return torch.zeros((0, self.out_dim), device=feature_map.device, dtype=feature_map.dtype)
+
+        target_dtype = feature_map.dtype
+        boxes_t = boxes.to(device=feature_map.device, dtype=target_dtype)
 
         # Build grid for each box: map [x1, y1, x2, y2] in [0, 1] to [-1, 1]
         # x_norm = 2 * x - 1
-        x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+        x1, y1, x2, y2 = boxes_t[:, 0], boxes_t[:, 1], boxes_t[:, 2], boxes_t[:, 3]
 
         # Generate sample points for (pool_size, pool_size)
-        steps = torch.linspace(0, 1, self.pool_size, device=boxes.device)
+        steps = torch.linspace(0, 1, self.pool_size, device=feature_map.device, dtype=target_dtype)
         # grid shape: (N, pool_size, pool_size, 2)
         gx = x1[:, None, None] + (x2 - x1)[:, None, None] * steps[None, None, :]
         gy = y1[:, None, None] + (y2 - y1)[:, None, None] * steps[None, :, None]
         gx = gx.expand(n, self.pool_size, self.pool_size)
         gy = gy.expand(n, self.pool_size, self.pool_size)
 
-        grid = torch.stack([gx * 2.0 - 1.0, gy * 2.0 - 1.0], dim=-1)  # (N, P, P, 2)
+        grid = torch.stack([gx * 2.0 - 1.0, gy * 2.0 - 1.0], dim=-1).to(dtype=target_dtype)  # (N, P, P, 2)
 
         # Expand feature_map to (N, C, H, W)
         f_expanded = feature_map.expand(n, -1, -1, -1)
         sampled = F.grid_sample(f_expanded, grid, mode='bilinear', padding_mode='border', align_corners=False)
         # sampled: (N, C, P, P)
         pooled = sampled.mean(dim=[-2, -1])  # (N, C)
+
+        # Align dtype if called outside autocast with half/bf16 feature maps
+        proj_dtype = self.proj[0].weight.dtype
+        if pooled.dtype != proj_dtype and not (
+            torch.is_autocast_enabled("cuda") or torch.is_autocast_enabled("cpu")
+        ):
+            pooled = pooled.to(dtype=proj_dtype)
 
         return self.proj(pooled)  # (N, out_dim)
 
@@ -114,22 +127,62 @@ class SemanticDetector(nn.Module):
         super().__init__()
         self.confidence = confidence
         self.max_objects = max_objects
-        self.yolo = None
-        self._fallback = None
+
+        # Store YOLO outside nn.Module._modules so model.train()/eval() never invokes YOLO.train() CLI
+        object.__setattr__(self, "_yolo_wrapper", None)
+
+        from .graph import GridDetector
+        self._fallback = GridDetector(max_objects)
+
+        lut = torch.full((256,), 2, dtype=torch.long)
+        for cid in PERSON_CLASSES:
+            lut[cid] = 0
+        for cid in VEHICLE_CLASSES:
+            lut[cid] = 1
+        self.register_buffer("_semantic_lut", lut, persistent=False)
 
         try:
             from ultralytics import YOLO
-            self.yolo = YOLO(model_name)
-            self.yolo.fuse()
-            if hasattr(self.yolo, "model") and hasattr(self.yolo.model, "eval"):
-                self.yolo.model.eval()
-        except Exception:
-            from .graph import GridDetector
-            self._fallback = GridDetector(max_objects)
+            yolo_obj = YOLO(model_name)
+            yolo_obj.fuse()
+            if hasattr(yolo_obj, "model") and isinstance(yolo_obj.model, nn.Module):
+                yolo_obj.model.train(False)
+            object.__setattr__(self, "_yolo_wrapper", yolo_obj)
+        except Exception as exc:
+            logger.warning("YOLO init failed for '%s'; using GridDetector fallback: %s", model_name, exc)
+
+    def __setattr__(self, name: str, value) -> None:
+        if name == "yolo":
+            object.__setattr__(self, "_yolo_wrapper", value)
+            return
+        super().__setattr__(name, value)
+
+    @property
+    def yolo(self):
+        return getattr(self, "_yolo_wrapper", None)
+
+    @yolo.setter
+    def yolo(self, value):
+        object.__setattr__(self, "_yolo_wrapper", value)
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        yolo_wrapper = self.yolo
+        if yolo_wrapper is not None and hasattr(yolo_wrapper, "model") and isinstance(yolo_wrapper.model, nn.Module):
+            yolo_wrapper.model.train(False)
+        return self
 
     @property
     def has_yolo(self) -> bool:
         return self.yolo is not None
+
+    def _map_semantic_types(self, cids: torch.Tensor) -> torch.Tensor:
+        lut = self._semantic_lut.to(device=cids.device)
+        valid = (cids >= 0) & (cids < lut.numel())
+        sem = torch.full_like(cids, 2, dtype=torch.long)
+        if valid.any():
+            sem[valid] = lut[cids[valid]]
+        return sem
 
     @torch.no_grad()
     def forward(self, frame: torch.Tensor) -> DetectionResult:
@@ -144,43 +197,78 @@ class SemanticDetector(nn.Module):
             return self._yolo_detect(frame, h, w)
         return self._fallback_detect(frame, h, w)
 
-    def _yolo_detect(self, frame: torch.Tensor, h: int, w: int) -> DetectionResult:
-        img = (frame.unsqueeze(0) * 255).byte()
-        results = self.yolo(img, verbose=False, conf=self.confidence)
+    @torch.no_grad()
+    def detect_batch(self, frames: torch.Tensor) -> List[DetectionResult]:
+        """Run batched detection across (N, 3, H, W) normalized [0, 1] frames."""
+        if frames.ndim == 3:
+            frames = frames.unsqueeze(0)
+        n, _, h, w = frames.shape
+        if n == 0:
+            return []
 
-        if len(results) == 0 or len(results[0].boxes) == 0:
-            return self._empty(frame.device)
+        if self.yolo is None:
+            return [self._fallback_detect(frames[i], h, w) for i in range(n)]
 
-        det = results[0].boxes
-        boxes_px = det.xyxy.float()
-        scores = det.conf.float()
-        cids = det.cls.long()
+        imgs = frames.float().clamp(0.0, 1.0)
+        pad_h = (32 - h % 32) % 32
+        pad_w = (32 - w % 32) % 32
+        if pad_h > 0 or pad_w > 0:
+            imgs = F.pad(imgs, (0, pad_w, 0, pad_h), value=0.0)
 
-        boxes_norm = boxes_px.clone()
-        boxes_norm[:, [0, 2]] /= w
-        boxes_norm[:, [1, 3]] /= h
+        results = self.yolo(imgs, verbose=False, conf=self.confidence)
+        outputs: List[DetectionResult] = []
 
-        sem = torch.tensor(
-            [_semantic_type(int(c)) for c in cids],
-            device=frame.device,
-            dtype=torch.long
-        )
+        for i in range(n):
+            if i >= len(results) or results[i].boxes is None or len(results[i].boxes) == 0:
+                outputs.append(self._empty(frames.device))
+                continue
 
-        if len(boxes_norm) > self.max_objects:
-            topk = scores.topk(self.max_objects).indices
-            boxes_norm, scores, cids, sem = (
-                boxes_norm[topk], scores[topk], cids[topk], sem[topk]
+            det = results[i].boxes
+            boxes_px = det.xyxy.float().to(frames.device)
+            scores = det.conf.float().to(frames.device)
+            cids = det.cls.long().to(frames.device)
+
+            boxes_norm = boxes_px.clone()
+            boxes_norm[:, [0, 2]] /= float(max(w, 1))
+            boxes_norm[:, [1, 3]] /= float(max(h, 1))
+            boxes_norm.clamp_(0.0, 1.0)
+
+            valid_box = (boxes_norm[:, 2] > boxes_norm[:, 0] + 1e-4) & (
+                boxes_norm[:, 3] > boxes_norm[:, 1] + 1e-4
             )
+            if not valid_box.any():
+                outputs.append(self._empty(frames.device))
+                continue
 
-        return DetectionResult(
-            boxes=boxes_norm.to(frame.device),
-            scores=scores.to(frame.device),
-            class_ids=cids.to(frame.device),
-            semantic_types=sem.to(frame.device),
-        )
+            boxes_norm = boxes_norm[valid_box]
+            scores = scores[valid_box]
+            cids = cids[valid_box]
+            sem = self._map_semantic_types(cids)
+
+            if len(boxes_norm) > self.max_objects:
+                topk = scores.topk(self.max_objects).indices
+                boxes_norm, scores, cids, sem = (
+                    boxes_norm[topk], scores[topk], cids[topk], sem[topk]
+                )
+
+            outputs.append(DetectionResult(
+                boxes=boxes_norm,
+                scores=scores,
+                class_ids=cids,
+                semantic_types=sem,
+            ))
+
+        return outputs
+
+    def _yolo_detect(self, frame: torch.Tensor, h: int, w: int) -> DetectionResult:
+        return self.detect_batch(frame.unsqueeze(0))[0]
 
     def _fallback_detect(self, frame: torch.Tensor, h: int, w: int) -> DetectionResult:
-        boxes = self._fallback(frame)
+        if self._fallback is None:
+            from .graph import GridDetector
+            self._fallback = GridDetector(self.max_objects)
+
+        boxes = self._fallback(frame).clamp(0.0, 1.0)
         n = len(boxes)
 
         # Heuristic semantic type tagging:
@@ -196,15 +284,15 @@ class SemanticDetector(nn.Module):
 
         return DetectionResult(
             boxes=boxes,
-            scores=torch.ones(n, device=frame.device),
+            scores=torch.ones(n, device=frame.device, dtype=torch.float32),
             class_ids=sem,
             semantic_types=sem,
         )
 
     def _empty(self, device: torch.device) -> DetectionResult:
         return DetectionResult(
-            boxes=torch.tensor([[0.0, 0.0, 1.0, 1.0]], device=device),
-            scores=torch.ones(1, device=device),
-            class_ids=torch.zeros(1, device=device, dtype=torch.long),
+            boxes=torch.tensor([[0.0, 0.0, 1.0, 1.0]], device=device, dtype=torch.float32),
+            scores=torch.ones(1, device=device, dtype=torch.float32),
+            class_ids=torch.full((1,), -1, device=device, dtype=torch.long),
             semantic_types=torch.full((1,), 2, device=device, dtype=torch.long),
         )
