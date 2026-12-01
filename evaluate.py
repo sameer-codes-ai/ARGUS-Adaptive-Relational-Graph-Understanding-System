@@ -32,9 +32,13 @@ def parse_args():
     parser.add_argument('--checkpoint', type=Path, required=True, help='Path to model checkpoint (.pt).')
     parser.add_argument('--manifest', type=str, default=None, help='Path to evaluation manifest CSV.')
     parser.add_argument('--synthetic', action='store_true', help='Evaluate on synthetic data.')
-    parser.add_argument('--batch-size', type=int, default=4, help='Batch size for evaluation.')
-    parser.add_argument('--frames', type=int, default=16, help='Number of frames per clip.')
+    parser.add_argument('--batch-size', type=int, default=None, help='Batch size for evaluation.')
+    parser.add_argument('--frames', type=int, default=None, help='Number of frames per clip.')
     parser.add_argument('--image-size', type=int, default=None, help='Spatial resolution. Auto-detected from checkpoint if not specified.')
+    parser.add_argument('--threshold', type=float, default=0.5, help='Classification decision threshold.')
+    parser.add_argument('--num-workers', type=int, default=0, help='Number of DataLoader workers (default: 0).')
+    parser.add_argument('--amp', action='store_true', help='Enable AMP autocast during CUDA evaluation.')
+    parser.add_argument('--unsafe-load', action='store_true', help='Allow weights_only=False when loading legacy checkpoints.')
     parser.add_argument('--output-json', type=Path, default=None, help='Optional path to save metrics JSON.')
     parser.add_argument('--max-samples', type=int, default=None, help='Limit evaluation samples for fast testing.')
     return parser.parse_args()
@@ -43,13 +47,21 @@ def parse_args():
 def main():
     args = parse_args()
 
+    yaml_cfg = {}
     if args.config and args.config.exists():
         import yaml
         with open(args.config, 'r', encoding='utf-8') as f:
             yaml_cfg = yaml.safe_load(f) or {}
-        data_cfg = yaml_cfg.get('data', {})
-        if not args.manifest:
-            args.manifest = data_cfg.get('test_manifest') or data_cfg.get('val_manifest')
+
+    data_cfg = yaml_cfg.get('data', {})
+    model_cfg = yaml_cfg.get('model', {})
+    train_cfg = yaml_cfg.get('training', {})
+
+    if args.manifest is None:
+        args.manifest = data_cfg.get('test_manifest') or data_cfg.get('val_manifest')
+
+    frames_per_clip = args.frames if args.frames is not None else data_cfg.get('frames', 16)
+    batch_size = args.batch_size if args.batch_size is not None else train_cfg.get('batch_size', 4)
 
     if not args.synthetic and not args.manifest:
         raise ValueError("Either --synthetic, --manifest, or a --config containing test_manifest must be specified.")
@@ -62,12 +74,20 @@ def main():
 
     with open(args.checkpoint, 'rb') as f:
         checkpoint_bytes = io.BytesIO(f.read())
-    state = torch.load(checkpoint_bytes, map_location=device, weights_only=False)
+    state = torch.load(checkpoint_bytes, map_location=device, weights_only=(not args.unsafe_load))
 
-    saved_cfg = state.get('config', {})
-    config = ARGUSConfig.from_dict(saved_cfg) if saved_cfg else ARGUSConfig()
+    saved_cfg = state.get('config', {}) if isinstance(state, dict) else {}
+    if saved_cfg:
+        config = ARGUSConfig.from_dict(saved_cfg)
+    elif model_cfg:
+        config = ARGUSConfig.from_dict(model_cfg)
+    else:
+        config = ARGUSConfig()
+
     if args.image_size is not None:
         config.image_size = args.image_size
+    elif not saved_cfg and 'image_size' in data_cfg:
+        config.image_size = data_cfg['image_size']
 
     model = ARGUS(config=config).to(device)
     state_dict = state['model'] if isinstance(state, dict) and 'model' in state else state
@@ -76,13 +96,47 @@ def main():
     print(f"Loaded checkpoint: {args.checkpoint} (Epoch {state.get('epoch', '?') if isinstance(state, dict) else '?'})")
 
     if args.synthetic:
-        dataset = SyntheticSurveillance(count=48, frames=args.frames, size=config.image_size)
+        dataset = SyntheticSurveillance(count=48, frames=frames_per_clip, size=config.image_size, seed=1337)
     else:
-        dataset = VideoManifest(args.manifest, frames=args.frames, image_size=config.image_size)
+        dataset = VideoManifest(args.manifest, frames=frames_per_clip, image_size=config.image_size)
 
-    total_samples_to_eval = min(len(dataset), args.max_samples) if args.max_samples else len(dataset)
-    loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
+    total_samples_to_eval = min(len(dataset), args.max_samples) if args.max_samples is not None else len(dataset)
+    if total_samples_to_eval <= 0:
+        print("No samples to evaluate.")
+        empty_metrics = {
+            'accuracy': 0.0, 'precision': 0.0, 'recall': 0.0, 'f1': 0.0,
+            'auc_roc': 0.5, 'average_precision': 0.0,
+            'fps': 0.0, 'latency_ms_per_clip': 0.0,
+            'samples_evaluated': 0, 'total_time_s': 0.0,
+            'tp': 0, 'fp': 0, 'tn': 0, 'fn': 0,
+            'threshold': args.threshold,
+        }
+        if args.output_json:
+            args.output_json.parent.mkdir(parents=True, exist_ok=True)
+            with open(args.output_json, 'w', encoding='utf-8') as f:
+                json.dump(empty_metrics, f, indent=2)
+        return
+
+    workers = max(0, int(args.num_workers))
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=workers,
+        pin_memory=torch.cuda.is_available(),
+        persistent_workers=(workers > 0),
+    )
     print(f"Evaluating {total_samples_to_eval} samples...\n")
+
+    use_amp = bool(args.amp and device == 'cuda')
+
+    # 1 warmup forward pass so lazy CUDA/cuDNN initialization does not skew latency measurements
+    with torch.no_grad():
+        warmup_clip = torch.zeros(1, frames_per_clip, 3, config.image_size, config.image_size, device=device)
+        with torch.amp.autocast(device_type=device, enabled=use_amp):
+            _ = model(warmup_clip)
+        if device == 'cuda':
+            torch.cuda.synchronize()
 
     all_scores, all_labels = [], []
     total_time = 0.0
@@ -100,17 +154,37 @@ def main():
 
     with torch.no_grad():
         for frames, labels in loader:
-            b, t = frames.shape[:2]
-            frames = frames.to(device)
+            if args.max_samples is not None:
+                remaining = args.max_samples - samples_processed
+                if remaining <= 0:
+                    break
+                if frames.shape[0] > remaining:
+                    frames = frames[:remaining]
+                    labels = labels[:remaining]
 
+            b, t = frames.shape[:2]
+            frames = frames.to(device, non_blocking=True)
+
+            if device == 'cuda':
+                torch.cuda.synchronize()
             step_start = time.perf_counter()
-            out = model(frames)
+            with torch.amp.autocast(device_type=device, enabled=use_amp):
+                out = model(frames)
+            if device == 'cuda':
+                torch.cuda.synchronize()
             step_elapsed = time.perf_counter() - step_start
 
             total_time += step_elapsed
             total_frames += b * t
 
-            clip_scores = out.scores.max(dim=1).values.cpu()
+            valid_mask = getattr(out, "valid_mask", None)
+            if valid_mask is not None:
+                mask = valid_mask.to(device=out.scores.device, dtype=torch.bool)
+                has_valid = mask.any(dim=1)
+                masked = out.scores.masked_fill(~mask, -1.0).max(dim=1).values
+                clip_scores = torch.where(has_valid, masked, out.scores.max(dim=1).values).cpu()
+            else:
+                clip_scores = out.scores.max(dim=1).values.cpu()
             all_scores.append(clip_scores)
             all_labels.append(labels.cpu())
 
@@ -122,7 +196,7 @@ def main():
             })
             pbar.update(b)
 
-            if args.max_samples and samples_processed >= args.max_samples:
+            if args.max_samples is not None and samples_processed >= args.max_samples:
                 break
 
     pbar.close()
@@ -131,7 +205,7 @@ def main():
     scores_t = torch.cat(all_scores)
     labels_t = torch.cat(all_labels)
 
-    metrics = binary_metrics(scores_t, labels_t)
+    metrics = binary_metrics(scores_t, labels_t, threshold=args.threshold)
     fps = total_frames / max(total_time, 1e-6)
     ms_per_clip = (total_time / max(samples_processed, 1)) * 1000.0
 
@@ -139,8 +213,9 @@ def main():
     metrics['latency_ms_per_clip'] = round(ms_per_clip, 2)
     metrics['samples_evaluated'] = samples_processed
     metrics['total_time_s'] = round(wall_clock_time, 2)
+    metrics['threshold'] = args.threshold
 
-    pred_binary = (scores_t >= 0.5).long()
+    pred_binary = (scores_t >= args.threshold).long()
     labels_long = labels_t.long()
     tp = ((pred_binary == 1) & (labels_long == 1)).sum().item()
     fp = ((pred_binary == 1) & (labels_long == 0)).sum().item()
