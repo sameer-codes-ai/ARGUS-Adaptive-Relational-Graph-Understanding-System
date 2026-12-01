@@ -13,7 +13,7 @@ End-to-end architecture unifying:
 
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -33,6 +33,9 @@ class ARGUSOutput:
     boxes: List[List[torch.Tensor]]
     saliency: Optional[List[List[torch.Tensor]]] = None
     node_importance: Optional[List[List[torch.Tensor]]] = None
+    valid_mask: Optional[torch.Tensor] = None
+    topk_indices: Optional[List[List[torch.Tensor]]] = None
+    graph_stats: Optional[List[List[Dict[str, int]]]] = None
 
 
 class ARGUS(nn.Module):
@@ -107,7 +110,8 @@ class ARGUS(nn.Module):
         # ── Module 5: Graph-Visual Cross-Attention Fusion ────────────────
         self.fusion = GraphVisualFusion(
             visual_dim=self.cfg.dim,
-            graph_dim=self.cfg.graph_dim
+            graph_dim=self.cfg.graph_dim,
+            heads=self.cfg.heads,
         )
 
         # ── Module 6: Graph-Guided Visual Token Pruning ──────────────────
@@ -132,87 +136,215 @@ class ARGUS(nn.Module):
             nn.Sigmoid()
         )
 
+    def reset_memory(self) -> None:
+        """Clear the streaming temporal memory bank."""
+        self.memory.reset()
+
+    @staticmethod
+    def _compute_graph_stats(
+        boxes: torch.Tensor,
+        edges: Tuple[torch.Tensor, torch.Tensor],
+        det_result,
+    ) -> Dict[str, int]:
+        num_nodes = int(boxes.shape[0])
+        num_edges = int(edges[0].shape[0])
+        if num_nodes == 0:
+            return {
+                "num_nodes": 0,
+                "num_edges": num_edges,
+                "num_persons": 0,
+                "num_vehicles": 0,
+                "num_objects": 0,
+            }
+        sem_types = getattr(det_result, "semantic_types", None)
+        if sem_types is not None and sem_types.numel() == num_nodes:
+            counts = torch.bincount(sem_types.clamp(0, 2).long(), minlength=3).cpu().tolist()
+            num_persons, num_vehicles, num_objects = int(counts[0]), int(counts[1]), int(counts[2])
+        else:
+            num_persons, num_vehicles, num_objects = 0, 0, num_nodes
+        return {
+            "num_nodes": num_nodes,
+            "num_edges": num_edges,
+            "num_persons": num_persons,
+            "num_vehicles": num_vehicles,
+            "num_objects": num_objects,
+        }
+
+    def _encode_frame_from_features(
+        self,
+        frame: torch.Tensor,
+        patches: torch.Tensor,
+        active_feat_map: torch.Tensor,
+        det_result,
+        prev_boxes: Optional[torch.Tensor] = None,
+        dt: int = 1,
+        prev_graph_state: Optional[Dict[str, object]] = None,
+    ):
+        det_boxes = det_result.boxes if hasattr(det_result, 'boxes') else det_result
+
+        vis_features = None
+        if self.roi_extractor is not None:
+            vis_features = self.roi_extractor(active_feat_map, det_boxes)
+
+        nodes, edges, edge_attr, boxes, graph_state = self.graph_builder.build(
+            frame,
+            prev_boxes=prev_boxes,
+            visual_features=vis_features,
+            detection_result=det_result,
+            dt=dt,
+            prev_state=prev_graph_state,
+            return_state=True,
+        )
+        g_embed = self.edge_gat(nodes, edges, edge_attr)
+
+        # Reuse g_proj from GraphVisualFusion instead of recomputing it
+        fused, g_proj = self.fusion(patches, g_embed, return_g_proj=True)
+
+        if g_proj.shape[1] == 0:
+            graph_affinity = None
+        else:
+            fused_norm = F.normalize(fused, dim=-1)
+            g_norm = F.normalize(g_proj, dim=-1)
+            sim = torch.bmm(fused_norm, g_norm.transpose(1, 2))
+            graph_affinity = sim.max(dim=-1).values
+
+        pruned, topk_scores, topk_idx = self.pruner(fused, graph_affinity=graph_affinity)
+        frame_token = pruned.sum(dim=1)
+        stats = self._compute_graph_stats(boxes, edges, det_result)
+        return frame_token, boxes, topk_scores, topk_idx, g_embed, graph_state, stats
+
     def _encode_frame(self, frame: torch.Tensor, prev_boxes: Optional[torch.Tensor] = None):
-        # 1. Visual Token Extraction
         if self.backbone is not None:
             patches, feat_maps = self.backbone(frame)
             active_feat_map = feat_maps[self.backbone.token_stage_idx]
         else:
             p = self.patch_proj(frame.unsqueeze(0))
             patches = p.flatten(2).transpose(1, 2)
-            active_feat_map = p
+            active_feat_map = p.squeeze(0)
 
-        # 2. Run detection ONCE (shared between RoI and graph builder)
         det_result = self.graph_builder.detector(frame)
-        if hasattr(det_result, 'boxes'):
-            det_boxes = det_result.boxes
-        else:
-            det_boxes = det_result
-
-        # 3. RoI features (if enabled)
-        vis_features = None
-        if self.roi_extractor is not None:
-            vis_features = self.roi_extractor(active_feat_map, det_boxes)
-
-        # 4. Scene Graph Construction & Attention (pass pre-computed detection)
-        nodes, edges, edge_attr, boxes = self.graph_builder.build(
-            frame, prev_boxes=prev_boxes, visual_features=vis_features,
-            detection_result=det_result
+        frame_token, boxes, topk_scores, _, g_embed, _, _ = self._encode_frame_from_features(
+            frame=frame,
+            patches=patches,
+            active_feat_map=active_feat_map,
+            det_result=det_result,
+            prev_boxes=prev_boxes,
         )
-        g_embed = self.edge_gat(nodes, edges, edge_attr)
-
-        # 4. Graph-Visual Fusion
-        fused = self.fusion(patches, g_embed)
-
-        # 5. Graph-Guided Pruning
-        g_proj = self.fusion.g_proj(g_embed)
-        if g_proj.ndim == 2:
-            g_proj = g_proj.unsqueeze(0)
-        fused_norm = F.normalize(fused, dim=-1)
-        g_norm = F.normalize(g_proj, dim=-1)
-        sim = torch.bmm(fused_norm, g_norm.transpose(1, 2))
-        graph_affinity = sim.max(dim=-1).values
-
-        pruned, topk_scores, topk_idx = self.pruner(fused, graph_affinity=graph_affinity)
-        frame_token = pruned.mean(dim=1)
         return frame_token, boxes, topk_scores, g_embed
 
+    def _validate_input(self, frames: torch.Tensor) -> Tuple[int, int]:
+        if frames.ndim != 5:
+            raise ValueError(
+                f"Expected 5D input tensor (B, T, C, H, W), got shape {tuple(frames.shape)}"
+            )
+        b, t, c, h, w = frames.shape
+        if b < 1 or t < 1:
+            raise ValueError(
+                f"Expected B >= 1 and T >= 1, got B={b}, T={t}"
+            )
+        if t > self.cfg.max_frames:
+            raise ValueError(
+                f"Input clip length T={t} exceeds max_frames={self.cfg.max_frames}"
+            )
+        if c != 3:
+            raise ValueError(f"Expected 3 channels (C=3), got C={c}")
+        min_size = 32 if self.backbone is not None else self.cfg.patch_size
+        if h < min_size or w < min_size:
+            raise ValueError(
+                f"Frame spatial size ({h}, {w}) is smaller than minimum ({min_size}, {min_size})"
+            )
+        return b, t
+
     def forward(self, frames: torch.Tensor, stream: bool = False) -> ARGUSOutput:
-        b, t = frames.shape[:2]
+        b, _ = self._validate_input(frames)
         selected_batches, raw_scores = self.sampler.select(frames)
+
+        # Gather all selected frames into one batch (sum_k, 3, H, W)
+        selected_frame_list = []
+        clip_frame_indices: List[List[int]] = []
+        for i in range(b):
+            idx = selected_batches[i]
+            idx_list = idx.cpu().tolist()
+            clip_frame_indices.append(idx_list)
+            selected_frame_list.append(frames[i, idx])
+        all_selected_frames = torch.cat(selected_frame_list, dim=0)
+
+        # Single batched spatial feature extraction pass
+        if self.backbone is not None:
+            all_patches, feat_maps = self.backbone(all_selected_frames)
+            all_feat_maps = feat_maps[self.backbone.token_stage_idx]
+        else:
+            p = self.patch_proj(all_selected_frames)
+            all_patches = p.flatten(2).transpose(1, 2)
+            all_feat_maps = p
+
+        # Single batched detection pass if supported, otherwise per-frame fallback
+        detector = self.graph_builder.detector
+        if hasattr(detector, "detect_batch"):
+            all_det_results = detector.detect_batch(all_selected_frames)
+        else:
+            all_det_results = [detector(f) for f in all_selected_frames]
 
         batch_tokens = []
         batch_boxes = []
         batch_saliencies = []
+        batch_topk_indices = []
         batch_node_imp = []
+        batch_graph_stats = []
 
+        g_offset = 0
         for i in range(b):
-            chosen = selected_batches[i]
+            idx_list = clip_frame_indices[i]
             prev_boxes = None
+            prev_frame_idx = None
+            prev_graph_state = None
             clip_tokens = []
             clip_boxes = []
             clip_saliencies = []
+            clip_topk_idx = []
             clip_node_imp = []
+            clip_stats = []
 
-            for frame_idx in chosen:
-                f_token, boxes, saliency, node_emb = self._encode_frame(frames[i, frame_idx], prev_boxes)
+            for frame_idx in idx_list:
+                dt = 1 if prev_frame_idx is None else max(1, frame_idx - prev_frame_idx)
+                f_token, boxes, saliency, topk_idx, node_emb, graph_state, stats = (
+                    self._encode_frame_from_features(
+                        frame=frames[i, frame_idx],
+                        patches=all_patches[g_offset:g_offset + 1],
+                        active_feat_map=all_feat_maps[g_offset],
+                        det_result=all_det_results[g_offset],
+                        prev_boxes=prev_boxes,
+                        dt=dt,
+                        prev_graph_state=prev_graph_state,
+                    )
+                )
+                g_offset += 1
                 prev_boxes = boxes.detach()
+                prev_frame_idx = frame_idx
+                prev_graph_state = graph_state
+
                 clip_tokens.append(f_token)
                 clip_boxes.append(boxes)
                 clip_saliencies.append(saliency)
+                clip_topk_idx.append(topk_idx)
                 clip_node_imp.append(node_emb)
+                clip_stats.append(stats)
 
-            clip_tokens_t = torch.cat(clip_tokens, dim=0).unsqueeze(0)
-            batch_tokens.append(clip_tokens_t)
+            batch_tokens.append(torch.cat(clip_tokens, dim=0).unsqueeze(0))
             batch_boxes.append(clip_boxes)
             batch_saliencies.append(clip_saliencies)
+            batch_topk_indices.append(clip_topk_idx)
             batch_node_imp.append(clip_node_imp)
+            batch_graph_stats.append(clip_stats)
 
         max_t = max(bt.shape[1] for bt in batch_tokens)
+        valid_mask = torch.zeros((b, max_t), device=frames.device, dtype=torch.bool)
         padded_tokens = []
-        for bt in batch_tokens:
-            if bt.shape[1] < max_t:
-                pad = bt[:, -1:].expand(-1, max_t - bt.shape[1], -1)
+        for i, bt in enumerate(batch_tokens):
+            k_i = bt.shape[1]
+            valid_mask[i, :k_i] = True
+            if k_i < max_t:
+                pad = bt[:, -1:].expand(-1, max_t - k_i, -1)
                 padded = torch.cat([bt, pad], dim=1)
             else:
                 padded = bt
@@ -222,8 +354,17 @@ class ARGUS(nn.Module):
         # Dynamic Attention Modulation from spatial velocity & temporal entropy
         mod_weights = self.sampler.compute_attention_modulation(raw_scores, selected_batches, max_t)
 
-        enriched = self.memory(batch_tokens_t, update=stream)
-        encoded = self.temporal_encoder(enriched, modulation=mod_weights)
+        enriched, full_valid_mask = self.memory(
+            batch_tokens_t,
+            update=stream,
+            valid_mask=valid_mask,
+            return_mask=True,
+        )
+        encoded = self.temporal_encoder(
+            enriched,
+            modulation=mod_weights,
+            src_key_padding_mask=~full_valid_mask,
+        )
         current_encoded = encoded[:, -max_t:]
         pred_scores = self.head(current_encoded).squeeze(-1)
 
@@ -232,5 +373,8 @@ class ARGUS(nn.Module):
             sampled_indices=selected_batches,
             boxes=batch_boxes,
             saliency=batch_saliencies,
-            node_importance=batch_node_imp
+            node_importance=batch_node_imp,
+            valid_mask=valid_mask,
+            topk_indices=batch_topk_indices,
+            graph_stats=batch_graph_stats,
         )

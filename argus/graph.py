@@ -8,7 +8,7 @@ Implements Modules 3 & 4 of the ARGUS research design:
 """
 
 from __future__ import annotations
-from typing import Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -20,29 +20,47 @@ class GridDetector:
         self.max_objects = max_objects
 
     @torch.no_grad()
-    def __call__(self, frame: torch.Tensor) -> torch.Tensor:
-        h, w = frame.shape[-2:]
-        gray = frame.mean(0)
+    def _detect_batch_tensor(self, frames: torch.Tensor) -> torch.Tensor:
+        """Vectorized grid detection on (B, 3, H, W) returning (B, K, 4) normalized xyxy boxes."""
+        b, _, h, w = frames.shape
+        device = frames.device
+        gray = frames.mean(dim=1)  # (B, H, W)
         gx = torch.zeros_like(gray)
         gy = torch.zeros_like(gray)
-        gx[:, :-1] = torch.abs(gray[:, 1:] - gray[:, :-1])
-        gy[:-1, :] = torch.abs(gray[1:, :] - gray[:-1, :])
+        gx[:, :, :-1] = torch.abs(gray[:, :, 1:] - gray[:, :, :-1])
+        gy[:, :-1, :] = torch.abs(gray[:, 1:, :] - gray[:, :-1, :])
         energy = gx + gy
+
         cell = max(8, min(h, w) // 6)
-        candidates = []
-        for y in range(0, h - cell + 1, cell):
-            for x in range(0, w - cell + 1, cell):
-                score = energy[y:y + cell, x:x + cell].sum().item() + gray[y:y + cell, x:x + cell].var().item()
-                candidates.append((score, x, y, x + cell, y + cell))
-        candidates.sort(key=lambda a: float(a[0]), reverse=True)
-        boxes = torch.tensor(
-            [[x / w, y / h, x2 / w, y2 / h] for _, x, y, x2, y2 in candidates[:self.max_objects]],
-            device=frame.device,
-            dtype=torch.float32
-        )
-        if len(boxes) == 0:
-            boxes = torch.tensor([[0.0, 0.0, 1.0, 1.0]], device=frame.device, dtype=torch.float32)
-        return boxes
+        if h < cell or w < cell:
+            fallback = torch.tensor([0.0, 0.0, 1.0, 1.0], device=device, dtype=torch.float32)
+            return fallback.view(1, 1, 4).expand(b, 1, 4).clone()
+
+        gray_patches = F.unfold(gray.unsqueeze(1), kernel_size=cell, stride=cell).transpose(1, 2)
+        energy_patches = F.unfold(energy.unsqueeze(1), kernel_size=cell, stride=cell).transpose(1, 2)
+        scores = energy_patches.sum(dim=-1) + gray_patches.var(dim=-1, unbiased=False)  # (B, L)
+
+        ys = torch.arange(0, h - cell + 1, cell, device=device, dtype=torch.float32)
+        xs = torch.arange(0, w - cell + 1, cell, device=device, dtype=torch.float32)
+        grid_y, grid_x = torch.meshgrid(ys, xs, indexing='ij')
+        gy_flat = grid_y.reshape(-1)
+        gx_flat = grid_x.reshape(-1)
+        all_boxes = torch.stack(
+            [gx_flat / w, gy_flat / h, (gx_flat + cell) / w, (gy_flat + cell) / h],
+            dim=-1,
+        )  # (L, 4)
+
+        k = min(self.max_objects, all_boxes.shape[0])
+        _, topk_idx = torch.topk(scores, k=k, dim=1)  # (B, k)
+        return all_boxes[topk_idx].to(dtype=torch.float32)
+
+    @torch.no_grad()
+    def __call__(self, frame: torch.Tensor) -> torch.Tensor:
+        return self._detect_batch_tensor(frame.unsqueeze(0))[0]
+
+    @torch.no_grad()
+    def detect_batch(self, frames: torch.Tensor) -> List[torch.Tensor]:
+        return list(self._detect_batch_tensor(frames).unbind(0))
 
 
 class DynamicSceneGraphBuilder:
@@ -69,13 +87,96 @@ class DynamicSceneGraphBuilder:
         else:
             self.detector = GridDetector(max_objects)
 
+    def _match_boxes(
+        self,
+        boxes: torch.Tensor,
+        prev_boxes: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Greedy 1-to-1 IoU / center-distance assignment from boxes to prev_boxes."""
+        n = boxes.shape[0]
+        device = boxes.device
+        if prev_boxes is None or prev_boxes.shape[0] == 0 or n == 0:
+            return torch.full((n,), -1, device=device, dtype=torch.long)
+
+        prev_b = prev_boxes.to(device=device, dtype=boxes.dtype)
+        n_prev = prev_b.shape[0]
+        centers = (boxes[:, :2] + boxes[:, 2:]) / 2.0
+        prev_centers = (prev_b[:, :2] + prev_b[:, 2:]) / 2.0
+        dist = torch.linalg.norm(centers.unsqueeze(1) - prev_centers.unsqueeze(0), dim=-1)
+
+        ix1 = torch.maximum(boxes[:, None, 0], prev_b[None, :, 0])
+        iy1 = torch.maximum(boxes[:, None, 1], prev_b[None, :, 1])
+        ix2 = torch.minimum(boxes[:, None, 2], prev_b[None, :, 2])
+        iy2 = torch.minimum(boxes[:, None, 3], prev_b[None, :, 3])
+        inter = (ix2 - ix1).clamp(min=0.0) * (iy2 - iy1).clamp(min=0.0)
+        area_cur = (boxes[:, 2] - boxes[:, 0]).clamp(min=0.0) * (boxes[:, 3] - boxes[:, 1]).clamp(min=0.0)
+        area_prv = (prev_b[:, 2] - prev_b[:, 0]).clamp(min=0.0) * (prev_b[:, 3] - prev_b[:, 1]).clamp(min=0.0)
+        iou = inter / (area_cur[:, None] + area_prv[None, :] - inter + 1e-6)
+
+        prox = (1.0 - dist / max(self.dist_threshold, 1e-6)).clamp(min=0.0)
+        eligible = (iou > 0.05) | (dist <= self.dist_threshold)
+        score_mat = torch.where(eligible, iou + 0.5 * prox, torch.full_like(iou, -1.0))
+
+        # Single transfer for tiny (N, N_prev) assignment matrix
+        score_rows = score_mat.detach().cpu().tolist()
+        used_rows = set()
+        used_cols = set()
+        candidates = []
+        for i in range(n):
+            row = score_rows[i]
+            for j in range(n_prev):
+                if row[j] >= 0.0:
+                    candidates.append((row[j], i, j))
+        candidates.sort(reverse=True)
+        matched_cpu = [-1] * n
+        for _, i, j in candidates:
+            if i not in used_rows and j not in used_cols:
+                matched_cpu[i] = j
+                used_rows.add(i)
+                used_cols.add(j)
+                if len(used_rows) == min(n, n_prev):
+                    break
+        return torch.tensor(matched_cpu, device=device, dtype=torch.long)
+
+    def _infer_prev_persist_matrix(
+        self,
+        prev_boxes: Optional[torch.Tensor],
+        prev_state: Optional[Dict[str, object]],
+        device: torch.device,
+    ) -> Optional[torch.Tensor]:
+        if prev_state is not None:
+            n_prev = int(prev_state["n_nodes"])
+            if n_prev == 0:
+                return None
+            p_src, p_dst = prev_state["edges"]  # type: ignore[misc]
+            p_val = prev_state["persist"]  # type: ignore[assignment]
+            mat = torch.zeros((n_prev, n_prev), device=device, dtype=torch.float32)
+            if p_src.numel() > 0:
+                mat[p_src.to(device), p_dst.to(device)] = p_val.to(device=device, dtype=torch.float32)
+            return mat
+
+        if prev_boxes is not None and prev_boxes.shape[0] > 0:
+            prev_b = prev_boxes.to(device=device)
+            n_prev = prev_b.shape[0]
+            prev_c = (prev_b[:, :2] + prev_b[:, 2:]) / 2.0
+            dist_prev = torch.linalg.norm(prev_c.unsqueeze(1) - prev_c.unsqueeze(0), dim=-1)
+            eye_prev = torch.eye(n_prev, device=device, dtype=torch.bool)
+            adj_prev = (dist_prev <= self.dist_threshold) & (~eye_prev)
+            if not adj_prev.any():
+                adj_prev = eye_prev
+            return adj_prev.float()
+        return None
+
     def build(
         self,
         frame: torch.Tensor,
         prev_boxes: Optional[torch.Tensor] = None,
         visual_features: Optional[torch.Tensor] = None,
-        detection_result=None
-    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]:
+        detection_result=None,
+        dt: int = 1,
+        prev_state: Optional[Dict[str, object]] = None,
+        return_state: bool = False,
+    ):
         """
         Build scene graph for a single frame.
 
@@ -84,14 +185,20 @@ class DynamicSceneGraphBuilder:
             prev_boxes: (N_prev, 4) boxes from prior frame for velocity estimation.
             visual_features: (N, D_vis) optional RoI visual features.
             detection_result: Pre-computed detection result to avoid re-running detector.
+            dt: Frame index delta from previous processed frame (>= 1).
+            prev_state: Optional tracking state returned by a previous build(..., return_state=True).
+            return_state: If True, also return tracking state dict as 5th tuple item.
         Returns:
             node_feats: (N, D_node)
             edges: (src, dst) long tensors
             edge_attr: (E, D_edge)
             boxes: (N, 4) bounding boxes
+            state (optional): dict when return_state=True
         """
+        device = frame.device
         # Detection step — use pre-computed result if available
         sem_types = None
+        scores = None
         if detection_result is not None:
             if hasattr(detection_result, 'boxes'):
                 boxes = detection_result.boxes
@@ -110,80 +217,123 @@ class DynamicSceneGraphBuilder:
         else:
             boxes = self.detector(frame)
 
-        n = len(boxes)
+        boxes = boxes.to(device=device, dtype=torch.float32)
+        n = boxes.shape[0]
+        use_sem_attrs = self.use_semantic and (sem_types is not None or n == 0)
+
+        # Clean N == 0 guard
+        if n == 0:
+            vis_dim = visual_features.shape[-1] if visual_features is not None else 0
+            node_dim = (10 if use_sem_attrs else 6) + vis_dim
+            edge_dim = 7 if use_sem_attrs else 4
+            node_feats = torch.zeros((0, node_dim), device=device, dtype=torch.float32)
+            src = torch.empty((0,), device=device, dtype=torch.long)
+            dst = torch.empty((0,), device=device, dtype=torch.long)
+            edge_attr = torch.zeros((0, edge_dim), device=device, dtype=torch.float32)
+            if return_state:
+                state = {"n_nodes": 0, "edges": (src, dst), "persist": torch.empty((0,), device=device)}
+                return node_feats, (src, dst), edge_attr, boxes, state
+            return node_feats, (src, dst), edge_attr, boxes
+
         centers = (boxes[:, :2] + boxes[:, 2:]) / 2.0
         sizes = (boxes[:, 2:] - boxes[:, :2]).clamp(min=1e-4)
 
-        if prev_boxes is not None and len(prev_boxes) == n:
-            prev_centers = (prev_boxes[:, :2] + prev_boxes[:, 2:]) / 2.0
-            velocity = centers - prev_centers
-        else:
-            velocity = torch.zeros_like(centers)
+        # Matched velocity scaled by dt
+        matched_prev = self._match_boxes(boxes, prev_boxes)
+        velocity = torch.zeros_like(centers)
+        valid_match = matched_prev >= 0
+        if valid_match.any() and prev_boxes is not None:
+            prev_b = prev_boxes.to(device=device, dtype=torch.float32)
+            prev_centers = (prev_b[:, :2] + prev_b[:, 2:]) / 2.0
+            dt_scale = float(max(1, int(dt)))
+            velocity[valid_match] = (
+                centers[valid_match] - prev_centers[matched_prev[valid_match]]
+            ) / dt_scale
 
         # Build node features
-        if self.use_semantic and sem_types is not None:
-            # 6 dims kinematics + 3 dims semantic one-hot + 1 dim confidence = 10 dims
-            sem_one_hot = F.one_hot(sem_types.clamp(0, 2), num_classes=3).float().to(frame.device)
-            conf = scores.unsqueeze(-1).to(frame.device) if 'scores' in locals() else torch.ones((n, 1), device=frame.device)
+        if use_sem_attrs and sem_types is not None:
+            sem_t = sem_types.to(device=device).long()
+            sem_one_hot = F.one_hot(sem_t.clamp(0, 2), num_classes=3).float()
+            conf = scores.to(device=device, dtype=torch.float32).unsqueeze(-1) if scores is not None else torch.ones((n, 1), device=device)
             node_parts = [centers, sizes, velocity, sem_one_hot, conf]
-            if visual_features is not None and visual_features.shape[0] == n:
-                node_parts.append(visual_features)
-            node_feats = torch.cat(node_parts, dim=-1)
         else:
-            # Legacy 6-dim node features: [centers, sizes, velocity]
             node_parts = [centers, sizes, velocity]
-            if visual_features is not None and visual_features.shape[0] == n:
-                node_parts.append(visual_features)
-            node_feats = torch.cat(node_parts, dim=-1)
+        if visual_features is not None and visual_features.shape[0] == n:
+            node_parts.append(visual_features.to(device=device, dtype=torch.float32))
+        node_feats = torch.cat(node_parts, dim=-1)
 
-        # Build edges and relational attributes
-        edges_src, edges_dst, edge_attrs = [], [], []
-        for i in range(n):
-            for j in range(n):
-                if i == j:
-                    continue
-                d = torch.norm(centers[i] - centers[j])
-                if d <= self.dist_threshold:
-                    bi = boxes[i]
-                    bj = boxes[j]
-                    ix1, iy1 = torch.max(bi[0], bj[0]), torch.max(bi[1], bj[1])
-                    ix2, iy2 = torch.min(bi[2], bj[2]), torch.min(bi[3], bj[3])
-                    inter = (ix2 - ix1).clamp(min=0) * (iy2 - iy1).clamp(min=0)
-                    area_i = (bi[2] - bi[0]) * (bi[3] - bi[1])
-                    area_j = (bj[2] - bj[0]) * (bj[3] - bj[1])
-                    union = area_i + area_j - inter + 1e-6
-                    iou = inter / union
-                    rel_vel = torch.norm(velocity[i] - velocity[j])
+        # Vectorized pairwise interaction edges & attributes
+        dist_mat = torch.linalg.norm(centers.unsqueeze(1) - centers.unsqueeze(0), dim=-1)
+        eye = torch.eye(n, device=device, dtype=torch.bool)
+        adj = (dist_mat <= self.dist_threshold) & (~eye)
+        edge_idx = torch.nonzero(adj, as_tuple=False)  # (E, 2)
 
-                    if self.use_semantic and sem_types is not None:
-                        ti = int(sem_types[i].item())
-                        tj = int(sem_types[j].item())
-                        is_p2p = 1.0 if (ti == 0 and tj == 0) else 0.0
-                        is_p2o = 1.0 if ((ti == 0 and tj != 0) or (ti != 0 and tj == 0)) else 0.0
-                        is_o2o = 1.0 if (ti != 0 and tj != 0) else 0.0
-                        # 4 kinematic + 3 relational = 7 dims
-                        edge_attrs.append([d.item(), iou.item(), rel_vel.item(), 1.0, is_p2p, is_p2o, is_o2o])
-                    else:
-                        # Legacy 4 dims
-                        edge_attrs.append([d.item(), iou.item(), rel_vel.item(), 1.0])
+        prev_persist_mat = self._infer_prev_persist_matrix(prev_boxes, prev_state, device)
 
-                    edges_src.append(i)
-                    edges_dst.append(j)
+        if edge_idx.shape[0] > 0:
+            src = edge_idx[:, 0]
+            dst = edge_idx[:, 1]
+            d = dist_mat[src, dst]
+            bi = boxes[src]
+            bj = boxes[dst]
+            ix1 = torch.maximum(bi[:, 0], bj[:, 0])
+            iy1 = torch.maximum(bi[:, 1], bj[:, 1])
+            ix2 = torch.minimum(bi[:, 2], bj[:, 2])
+            iy2 = torch.minimum(bi[:, 3], bj[:, 3])
+            inter = (ix2 - ix1).clamp(min=0.0) * (iy2 - iy1).clamp(min=0.0)
+            area_i = (bi[:, 2] - bi[:, 0]).clamp(min=0.0) * (bi[:, 3] - bi[:, 1]).clamp(min=0.0)
+            area_j = (bj[:, 2] - bj[:, 0]).clamp(min=0.0) * (bj[:, 3] - bj[:, 1]).clamp(min=0.0)
+            union = area_i + area_j - inter + 1e-6
+            iou = inter / union
+            rel_vel = torch.linalg.norm(velocity[src] - velocity[dst], dim=-1)
 
-        if not edges_src:
-            for i in range(n):
-                edges_src.append(i)
-                edges_dst.append(i)
-                if self.use_semantic and sem_types is not None:
-                    ti = int(sem_types[i].item())
-                    is_p = 1.0 if ti == 0 else 0.0
-                    edge_attrs.append([0.0, 1.0, 0.0, 1.0, is_p, 0.0, 1.0 - is_p])
-                else:
-                    edge_attrs.append([0.0, 1.0, 0.0, 1.0])
+            persist = torch.ones(src.shape[0], device=device, dtype=torch.float32)
+            if prev_persist_mat is not None:
+                ps = matched_prev[src]
+                pd = matched_prev[dst]
+                both = (ps >= 0) & (pd >= 0)
+                if both.any():
+                    prev_p = prev_persist_mat[ps[both], pd[both]]
+                    persist[both] = (prev_p + 1.0).clamp(max=16.0)
 
-        src = torch.tensor(edges_src, device=frame.device, dtype=torch.long)
-        dst = torch.tensor(edges_dst, device=frame.device, dtype=torch.long)
-        edge_attr = torch.tensor(edge_attrs, device=frame.device, dtype=torch.float32)
+            if use_sem_attrs and sem_types is not None:
+                sem_t = sem_types.to(device=device).long()
+                ti = sem_t[src]
+                tj = sem_t[dst]
+                is_p2p = ((ti == 0) & (tj == 0)).float()
+                is_p2o = (((ti == 0) & (tj != 0)) | ((ti != 0) & (tj == 0))).float()
+                is_o2o = ((ti != 0) & (tj != 0)).float()
+                edge_attr = torch.stack([d, iou, rel_vel, persist, is_p2p, is_p2o, is_o2o], dim=-1).float()
+            else:
+                edge_attr = torch.stack([d, iou, rel_vel, persist], dim=-1).float()
+        else:
+            # Self-loops when nodes exist but no pairwise edge passes dist_threshold
+            src = torch.arange(n, device=device, dtype=torch.long)
+            dst = src
+            zeros = torch.zeros(n, device=device, dtype=torch.float32)
+            ones = torch.ones(n, device=device, dtype=torch.float32)
+            persist = torch.ones(n, device=device, dtype=torch.float32)
+            if prev_persist_mat is not None:
+                ps = matched_prev
+                valid_self = ps >= 0
+                if valid_self.any():
+                    prev_p = prev_persist_mat[ps[valid_self], ps[valid_self]]
+                    persist[valid_self] = (prev_p + 1.0).clamp(max=16.0)
+
+            if use_sem_attrs and sem_types is not None:
+                sem_t = sem_types.to(device=device).long()
+                is_p = (sem_t == 0).float()
+                edge_attr = torch.stack([zeros, ones, zeros, persist, is_p, zeros, 1.0 - is_p], dim=-1).float()
+            else:
+                edge_attr = torch.stack([zeros, ones, zeros, persist], dim=-1).float()
+
+        if return_state:
+            state = {
+                "n_nodes": n,
+                "edges": (src.detach(), dst.detach()),
+                "persist": persist.detach(),
+            }
+            return node_feats, (src, dst), edge_attr, boxes, state
         return node_feats, (src, dst), edge_attr, boxes
 
 
@@ -194,6 +344,8 @@ class EdgeGAT(nn.Module):
     """
     def __init__(self, in_dim: int = 6, edge_dim: int = 4, out_dim: int = 128, heads: int = 4):
         super().__init__()
+        if out_dim <= 0 or heads <= 0 or out_dim % heads != 0:
+            raise ValueError(f"out_dim ({out_dim}) must be > 0 and divisible by heads ({heads})")
         self.heads = heads
         self.head_dim = out_dim // heads
         self.proj = nn.Linear(in_dim, out_dim)
@@ -204,44 +356,52 @@ class EdgeGAT(nn.Module):
 
     def forward(self, x: torch.Tensor, edges: Tuple[torch.Tensor, torch.Tensor], edge_attr: torch.Tensor) -> torch.Tensor:
         n = x.shape[0]
+        out_dim = self.heads * self.head_dim
         h = self.proj(x).view(n, self.heads, self.head_dim)
+        h_res = h.reshape(n, out_dim)
+        if n == 0:
+            proj_out = self.out_proj(h_res)
+            return proj_out + h_res.to(dtype=proj_out.dtype)
+
         src, dst = edges
-        e_feat = self.edge_proj(edge_attr).view(-1, self.heads, self.head_dim)
+        num_edges = src.shape[0]
+        if num_edges == 0:
+            proj_out = self.out_proj(h_res)
+            return proj_out + h_res.to(dtype=proj_out.dtype)
+
+        e_feat = self.edge_proj(edge_attr.to(dtype=h.dtype)).view(-1, self.heads, self.head_dim)
 
         h_src = h[src]
         h_dst = h[dst]
-        combined = torch.cat([h_src, h_dst, e_feat], dim=-1)
-        logits = (combined * self.attn.unsqueeze(0)).sum(dim=-1)
+        combined = torch.cat([h_src, h_dst, e_feat.to(dtype=h.dtype)], dim=-1)
+        logits = (combined * self.attn.unsqueeze(0).to(dtype=combined.dtype)).sum(dim=-1)
         logits = F.leaky_relu(logits, 0.2)
 
-        # Vectorized scatter-based attention
-        num_edges = logits.shape[0]
-        if num_edges == 0:
-            return self.out_proj(h.view(n, -1))
+        # Compute softmax in float32 with fp16-safe clamps for AMP stability
+        logits_f32 = logits.float()
+        max_logits = logits_f32.new_full((n, self.heads), float('-inf'))
+        max_logits.scatter_reduce_(0, dst.unsqueeze(-1).expand_as(logits_f32), logits_f32, reduce='amax', include_self=True)
+        max_logits = max_logits.clamp(min=-1e4)
 
-        # Scatter-max for numerical stability
-        max_logits = logits.new_full((n, self.heads), float('-inf'))
-        max_logits.scatter_reduce_(0, dst.unsqueeze(-1).expand_as(logits), logits, reduce='amax', include_self=True)
-        max_logits = max_logits.clamp(min=-1e9)
+        exp_logits = torch.exp((logits_f32 - max_logits[dst]).clamp(max=80.0))
 
-        exp_logits = torch.exp(logits - max_logits[dst])
-
-        sum_exp = torch.zeros(n, self.heads, device=x.device, dtype=x.dtype)
+        sum_exp = torch.zeros(n, self.heads, device=x.device, dtype=torch.float32)
         sum_exp.scatter_add_(0, dst.unsqueeze(-1).expand_as(exp_logits), exp_logits)
-        sum_exp = sum_exp.clamp(min=1e-8)
+        sum_exp = sum_exp.clamp(min=1e-6)
 
-        alpha = (exp_logits / sum_exp[dst]).unsqueeze(-1)
+        alpha = (exp_logits / sum_exp[dst]).to(dtype=h.dtype).unsqueeze(-1)
 
-        msg = (h_src + e_feat) * alpha
-        out = torch.zeros_like(h)
+        msg = (h_src + e_feat.to(dtype=h.dtype)) * alpha
+        out = torch.zeros_like(h, dtype=msg.dtype)
         out.scatter_add_(0, dst.unsqueeze(-1).unsqueeze(-1).expand_as(msg), msg)
 
         # Self-loop for isolated nodes (no incoming edges)
-        incoming_count = torch.zeros(n, device=x.device)
-        incoming_count.scatter_add_(0, dst, torch.ones(num_edges, device=x.device))
+        incoming_count = torch.zeros(n, device=x.device, dtype=torch.float32)
+        incoming_count.scatter_add_(0, dst, torch.ones(num_edges, device=x.device, dtype=torch.float32))
         isolated = (incoming_count == 0)
         if isolated.any():
-            out[isolated] = h[isolated]
+            out[isolated] = h[isolated].to(dtype=out.dtype)
 
-        out = out.view(n, -1)
-        return self.out_proj(out)
+        out_flat = out.reshape(n, out_dim)
+        proj_out = self.out_proj(out_flat)
+        return proj_out + h_res.to(dtype=proj_out.dtype)

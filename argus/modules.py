@@ -20,23 +20,33 @@ class GraphVisualFusion(nn.Module):
     Fuses dense visual patch tokens with structural scene graph embeddings
     via gated cross-attention.
     """
-    def __init__(self, visual_dim: int = 192, graph_dim: int = 128):
+    def __init__(self, visual_dim: int = 192, graph_dim: int = 128, heads: int = 4):
         super().__init__()
         self.g_proj = nn.Linear(graph_dim, visual_dim)
-        self.attn = nn.MultiheadAttention(embed_dim=visual_dim, num_heads=4, batch_first=True)
+        self.attn = nn.MultiheadAttention(embed_dim=visual_dim, num_heads=heads, batch_first=True)
         self.gate = nn.Sequential(nn.Linear(visual_dim * 2, visual_dim), nn.Sigmoid())
         self.norm = nn.LayerNorm(visual_dim)
 
-    def forward(self, visual_tokens: torch.Tensor, graph_tokens: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        visual_tokens: torch.Tensor,
+        graph_tokens: torch.Tensor,
+        return_g_proj: bool = False,
+    ):
         if visual_tokens.ndim == 2:
             visual_tokens = visual_tokens.unsqueeze(0)
         if graph_tokens.ndim == 2:
             graph_tokens = graph_tokens.unsqueeze(0)
 
         g_proj = self.g_proj(graph_tokens)
-        attended, _ = self.attn(visual_tokens, g_proj, g_proj)
-        gate_val = self.gate(torch.cat([visual_tokens, attended], dim=-1))
-        fused = self.norm(visual_tokens + gate_val * attended)
+        if g_proj.shape[1] == 0:
+            fused = self.norm(visual_tokens)
+        else:
+            attended, _ = self.attn(visual_tokens, g_proj, g_proj)
+            gate_val = self.gate(torch.cat([visual_tokens, attended], dim=-1))
+            fused = self.norm(visual_tokens + gate_val * attended)
+        if return_g_proj:
+            return fused, g_proj
         return fused
 
 
@@ -66,7 +76,9 @@ class GraphGuidedPruner(nn.Module):
         k = max(1, int(p * self.keep_ratio))
         topk_scores, topk_indices = torch.topk(scores, k=k, dim=1)
         topk_indices_exp = topk_indices.unsqueeze(-1).expand(-1, -1, tokens.shape[-1])
-        pruned_tokens = torch.gather(tokens, dim=1, index=topk_indices_exp)
+        gathered = torch.gather(tokens, dim=1, index=topk_indices_exp)
+        weights = F.softmax(topk_scores, dim=-1).unsqueeze(-1)
+        pruned_tokens = gathered * weights
         return pruned_tokens, topk_scores, topk_indices
 
 
@@ -78,32 +90,109 @@ class TemporalMemory(nn.Module):
         super().__init__()
         self.dim = dim
         self.size = size
-        self.register_buffer('bank', None)
+        self.register_buffer('bank', None, persistent=False)
+        self.register_buffer('bank_mask', None, persistent=False)
 
-    def reset(self):
+    def reset(self) -> None:
         self.bank = None
+        self.bank_mask = None
 
-    def forward(self, latest: torch.Tensor, update: bool = True) -> torch.Tensor:
-        b = latest.shape[0]
-        if self.bank is not None and self.bank.shape[0] != b:
-            if b < self.bank.shape[0]:
-                self.bank = self.bank[:b]
-            else:
-                self.bank = None
+    def forward(
+        self,
+        latest: torch.Tensor,
+        update: bool = True,
+        valid_mask: Optional[torch.Tensor] = None,
+        return_mask: bool = False,
+    ):
+        b, t_cur, d = latest.shape
+        if valid_mask is None:
+            c_mask = torch.ones((b, t_cur), device=latest.device, dtype=torch.bool)
+        else:
+            c_mask = valid_mask.to(device=latest.device, dtype=torch.bool)
+
+        # Bypass reading/updating bank when update=False (stream=False) or size <= 0
+        if not update or self.size <= 0:
+            if return_mask:
+                return latest, c_mask
+            return latest
+
+        if self.bank is not None and (self.bank.shape[0] != b or self.bank.shape[-1] != d):
+            self.bank = None
+            self.bank_mask = None
 
         if self.bank is None:
             enriched = latest
+            full_mask = c_mask
+            prev_bank = None
+            prev_mask = None
         else:
-            enriched = torch.cat([self.bank.to(latest.device), latest], dim=1)
+            prev_bank = self.bank.to(device=latest.device, dtype=latest.dtype)
+            prev_mask = (
+                self.bank_mask.to(device=latest.device, dtype=torch.bool)
+                if self.bank_mask is not None
+                else torch.ones(prev_bank.shape[:2], device=latest.device, dtype=torch.bool)
+            )
+            enriched = torch.cat([prev_bank, latest], dim=1)
+            full_mask = torch.cat([prev_mask, c_mask], dim=1)
 
-        if update:
-            with torch.no_grad():
-                if self.bank is None:
-                    new_bank = latest.detach()
-                else:
-                    new_bank = torch.cat([self.bank.to(latest.device), latest.detach()], dim=1)
-                self.bank = new_bank[:, -self.size:]
+        with torch.no_grad():
+            # Exclude padded frames from bank updates per batch item
+            per_item = []
+            max_len = 0
+            for i in range(b):
+                parts = []
+                if prev_bank is not None and prev_mask is not None:
+                    parts.append(prev_bank[i][prev_mask[i]])
+                parts.append(latest[i][c_mask[i]].detach())
+                combined_i = torch.cat(parts, dim=0)[-self.size:]
+                per_item.append(combined_i)
+                if combined_i.shape[0] > max_len:
+                    max_len = combined_i.shape[0]
+
+            if max_len == 0:
+                self.bank = None
+                self.bank_mask = None
+            else:
+                new_bank = latest.new_zeros((b, max_len, d))
+                new_mask = torch.zeros((b, max_len), device=latest.device, dtype=torch.bool)
+                for i, seq in enumerate(per_item):
+                    l_i = seq.shape[0]
+                    if l_i > 0:
+                        # Right-align valid memory so most recent tokens stay adjacent to current clip
+                        new_bank[i, max_len - l_i:] = seq
+                        new_mask[i, max_len - l_i:] = True
+                self.bank = new_bank
+                self.bank_mask = new_mask
+
+        if return_mask:
+            return enriched, full_mask
         return enriched
+
+
+class _ModulatedTransformerEncoderLayer(nn.TransformerEncoderLayer):
+    """
+    TransformerEncoderLayer that bypasses PyTorch's C++ MHA fastpath, which
+    mishandles non-binary 3D float additive attention masks in eval/no_grad mode.
+    """
+    def forward(
+        self,
+        src: torch.Tensor,
+        src_mask: Optional[torch.Tensor] = None,
+        src_key_padding_mask: Optional[torch.Tensor] = None,
+        is_causal: bool = False,
+    ) -> torch.Tensor:
+        x = src
+        if self.norm_first:
+            x = x + self._sa_block(
+                self.norm1(x), src_mask, src_key_padding_mask, is_causal=is_causal
+            )
+            x = x + self._ff_block(self.norm2(x))
+        else:
+            x = self.norm1(
+                x + self._sa_block(x, src_mask, src_key_padding_mask, is_causal=is_causal)
+            )
+            x = self.norm2(x + self._ff_block(x))
+        return x
 
 
 class TemporalEncoder(nn.Module):
@@ -114,23 +203,41 @@ class TemporalEncoder(nn.Module):
     def __init__(self, dim: int, layers: int, heads: int):
         super().__init__()
         self.heads = heads
-        layer = nn.TransformerEncoderLayer(dim, heads, dim * 4, dropout=0.1, batch_first=True, norm_first=True)
+        layer = _ModulatedTransformerEncoderLayer(
+            dim, heads, dim * 4, dropout=0.1, batch_first=True, norm_first=True
+        )
         self.encoder = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
 
-    def forward(self, x: torch.Tensor, modulation: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        modulation: Optional[torch.Tensor] = None,
+        src_key_padding_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         b, t = x.shape[:2]
         # Base causal upper-triangular mask
-        mask = torch.triu(torch.full((t, t), float('-inf'), device=x.device), 1)
+        causal_mask = torch.triu(torch.full((t, t), float('-inf'), device=x.device, dtype=x.dtype), 1)
 
         if modulation is not None:
-            # Dynamic attention modulation from spatial velocity and temporal entropy
+            # Dynamic attention modulation injected as additive attention logit bias
             if modulation.shape[1] < t:
                 pad = torch.full((b, t - modulation.shape[1]), 0.5, device=x.device, dtype=x.dtype)
-                mod_full = torch.cat([pad, modulation.to(x.dtype)], dim=1)
+                mod_full = torch.cat([pad, modulation.to(device=x.device, dtype=x.dtype)], dim=1)
             else:
-                mod_full = modulation[:, -t:].to(x.dtype)
-            # Modulate token scale by dynamism factor
-            scale = 1.0 + 0.5 * (mod_full.unsqueeze(-1) - 0.5)
-            x = x * scale
+                mod_full = modulation[:, -t:].to(device=x.device, dtype=x.dtype)
+            # Bias attended keys in [-1, 1] (0.5 -> 0.0 neutral)
+            key_bias = ((mod_full - 0.5) * 2.0).unsqueeze(1).expand(b, t, t)
+            attn_mask = (causal_mask.unsqueeze(0) + key_bias).unsqueeze(1).expand(b, self.heads, t, t)
+            attn_mask = attn_mask.reshape(b * self.heads, t, t)
+        else:
+            attn_mask = causal_mask
 
-        return self.encoder(x, mask=mask)
+        pad_mask = None
+        if src_key_padding_mask is not None:
+            if src_key_padding_mask.dtype == torch.bool:
+                pad_mask = torch.zeros_like(src_key_padding_mask, dtype=attn_mask.dtype)
+                pad_mask = pad_mask.masked_fill(src_key_padding_mask, float('-inf'))
+            else:
+                pad_mask = src_key_padding_mask.to(device=x.device, dtype=attn_mask.dtype)
+
+        return self.encoder(x, mask=attn_mask, src_key_padding_mask=pad_mask)

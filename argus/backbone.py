@@ -7,11 +7,15 @@ Implements Module 2 of the ARGUS research design:
 """
 
 from __future__ import annotations
+import logging
 import math
+import warnings
 from typing import List, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+logger = logging.getLogger(__name__)
 
 
 # ── Native ConvNeXt Block & Stage Implementation (Pure PyTorch) ──────────
@@ -115,12 +119,22 @@ class SpatialBackbone(nn.Module):
         self,
         name: str = "convnext_tiny",
         out_dim: int = 256,
-        frozen: bool = True
+        frozen: bool = True,
+        freeze_fallback: bool = False,
     ):
         super().__init__()
         self.name = name
         self.out_dim = out_dim
         self.use_timm = False
+
+        self.register_buffer(
+            "mean",
+            torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1),
+        )
+        self.register_buffer(
+            "std",
+            torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1),
+        )
 
         try:
             import timm
@@ -137,9 +151,15 @@ class SpatialBackbone(nn.Module):
                     self.token_stage_idx = i
                     break
             self.feat_dim = self.stage_dims[self.token_stage_idx]
-        except Exception:
-            # Native ConvNeXt fallback
+        except (ImportError, OSError, RuntimeError) as exc:
+            # Native ConvNeXt fallback (untrained unless loaded from checkpoint)
             self.use_timm = False
+            msg = (
+                f"Failed to load pretrained timm backbone '{name}' ({type(exc).__name__}: {exc}); "
+                "falling back to untrained NativeConvNeXt (kept trainable unless freeze_fallback=True)."
+            )
+            logger.warning(msg)
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
             self.model = NativeConvNeXt(depths=[2, 2, 4, 2], dims=[64, 128, 256, 384])
             # Stage 2 has stride 16 (4 * 2 * 2 = 16)
             self.token_stage_idx = 2
@@ -151,7 +171,7 @@ class SpatialBackbone(nn.Module):
             nn.Linear(self.feat_dim, out_dim),
         )
 
-        if frozen:
+        if frozen and (self.use_timm or freeze_fallback):
             self.freeze()
 
     def freeze(self):
@@ -176,6 +196,9 @@ class SpatialBackbone(nn.Module):
             x = x.unsqueeze(0)
 
         if self.use_timm:
+            mean = self.mean.to(device=x.device, dtype=x.dtype)
+            std = self.std.to(device=x.device, dtype=x.dtype)
+            x = (x - mean) / std
             feature_maps = self.model(x)
         else:
             feature_maps = self.model.forward_features(x)
