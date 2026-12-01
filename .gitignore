@@ -4,15 +4,27 @@ __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
+.cache/
+.testdeps/
+.wheels/
+*.whl
 
-# Temporary data caches
+# Temporary data caches & logs
 data/cache/
 *.tmp
+*.log
 
-# Checkpoints and output artifacts
+# Checkpoints, weights, and output artifacts
 outputs/
+runs/
 *.pt
 *.pth
+*.safetensors
+graphify-out/
+
+# Environment secrets
+.env
+.env.*
 
 # OS files
 .DS_Store

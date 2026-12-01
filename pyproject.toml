@@ -14,7 +14,22 @@ dependencies = [
     "tqdm>=4.66",
 ]
 
+[project.optional-dependencies]
+outer = [
+    "timm>=1.0",
+    "ultralytics>=8.3",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["argus*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "integration: end-to-end integration tests requiring video/checkpoint artifacts",
+]
 
