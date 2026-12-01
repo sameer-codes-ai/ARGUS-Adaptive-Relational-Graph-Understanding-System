@@ -11,7 +11,6 @@ import numpy as np
 import pytest
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import yaml
 
 from argus import (
@@ -748,3 +747,63 @@ def test_f06_f25_f26_web_demo_security_and_fail_fast(tmp_path):
             web_demo.GLOBAL_UNTRAINED,
             web_demo.GLOBAL_MODEL_LABEL,
         ) = saved_state
+
+
+def test_post_merge_regressions_graph_stats_stream_pt_osd_and_bank_mask(tmp_path):
+    """Regression test covering post-merge fixes: graph_stats contract, grayscale .pt stream, OSD severity, and bank_mask isolation."""
+    import infer
+    import web_demo
+
+    # 1. graph_stats emits semantic_types, num_nodes, and undirected num_edges matching annotate_frame
+    cfg = ARGUSConfig(image_size=64, patch_size=16, dim=64, graph_dim=32, temporal_layers=1, heads=4)
+    model = ARGUS(cfg).eval()
+    clip = torch.rand(1, 6, 3, 64, 64)
+    out = model(clip, stream=False)
+    assert out.graph_stats is not None and len(out.graph_stats[0]) > 0
+    st0 = out.graph_stats[0][0]
+    assert "num_nodes" in st0 and "num_edges" in st0 and "semantic_types" in st0
+    assert len(st0["semantic_types"]) == st0["num_nodes"]
+
+    boxes0 = out.boxes[0][0]
+    blank = np.zeros((128, 128, 3), dtype=np.uint8)
+    _, n_ent, n_edges = web_demo.annotate_frame(
+        blank, boxes0, score=0.70, threshold=0.85, frame_idx=0, total_frames=1, orig_idx=0,
+        semantic_types=st0["semantic_types"], dist_threshold=model.graph_builder.dist_threshold,
+    )
+    assert n_ent == st0["num_nodes"]
+    assert n_edges == st0["num_edges"]
+
+    # 2. annotate_frame respects high threshold (>0.65): score=0.70 < threshold=0.85 must render NORMAL green, not amber
+    normal_img, _, _ = web_demo.annotate_frame(
+        blank, None, score=0.70, threshold=0.85, frame_idx=0, total_frames=1, orig_idx=0,
+    )
+    med_img, _, _ = web_demo.annotate_frame(
+        blank, None, score=0.70, threshold=0.50, frame_idx=0, total_frames=1, orig_idx=0,
+    )
+    emerald = np.array([129, 185, 16], dtype=np.uint8)
+    amber = np.array([11, 158, 245], dtype=np.uint8)
+    assert np.all(normal_img == emerald, axis=-1).any()
+    assert not np.all(normal_img == amber, axis=-1).any()
+    assert np.all(med_img == amber, axis=-1).any()
+
+    # 3. infer._iter_stream_chunks converts 1-channel uint8 .pt clips to 3-channel [0, 1] float
+    pt_path = tmp_path / "gray_dark.pt"
+    torch.save(torch.ones((5, 1, 32, 32), dtype=torch.uint8), pt_path)
+    chunks = list(infer._iter_stream_chunks(pt_path, chunk_size=3, image_size=64))
+    assert len(chunks) == 2
+    assert chunks[0][0].shape == (3, 3, 64, 64)
+    assert chunks[1][0].shape == (2, 3, 64, 64)
+    assert chunks[0][0].max().item() < 0.01  # uint8(1) / 255.0
+
+    # 4. ExplainabilityEngine saves, clears, and restores both memory.bank and memory.bank_mask
+    model.reset_memory()
+    _ = model(clip, stream=True)
+    orig_bank = model.memory.bank.clone()
+    orig_mask = model.memory.bank_mask.clone()
+    eng = ExplainabilityEngine(model)
+    eng.register_hooks()
+    _ = eng.compute_node_attribution(clip)
+    eng.cleanup()
+    assert torch.equal(model.memory.bank, orig_bank)
+    assert torch.equal(model.memory.bank_mask, orig_mask)
+

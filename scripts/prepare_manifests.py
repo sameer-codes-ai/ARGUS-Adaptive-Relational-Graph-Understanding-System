@@ -19,12 +19,6 @@ DEFAULT_PROCESSED_ROOT = Path(os.environ.get("ARGUS_PROCESSED_ROOT", "processed/
 
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mkv", ".mov", ".webm", ".flv", ".wmv"}
 
-ANOMALY_CATEGORIES = {
-    "abuse", "arrest", "arson", "assault", "burglary", "explosion", "fighting",
-    "roadaccidents", "robbery", "shooting", "shoplifting", "stealing", "vandalism",
-    "violence", "fire", "theft", "accident", "violencep"
-}
-
 NORMAL_CATEGORIES = {
     "normal", "normalvideos", "nonviolence", "nonviolencep", "shanghaitech"
 }

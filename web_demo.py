@@ -19,7 +19,6 @@ import base64
 import html
 import json
 import mimetypes
-import os
 from pathlib import Path
 import re
 import sys
@@ -220,7 +219,10 @@ def annotate_frame(
     annotated = frame_bgr.copy()
 
     is_anomaly = score >= threshold
-    if score >= 0.90:
+    if not is_anomaly:
+        theme_bgr = (129, 185, 16)      # Emerald Green #10b981 in BGR
+        status_text = "NOMINAL SURVEILLANCE ACTIVITY"
+    elif score >= 0.90:
         theme_bgr = (94, 63, 244)       # Crimson Red #f43f5e in BGR
         status_text = "CRITICAL ALERT: KINETIC ALTERCATION"
     elif score >= 0.80:
@@ -229,12 +231,9 @@ def annotate_frame(
     elif score >= 0.65:
         theme_bgr = (11, 158, 245)      # Warm Amber #f59e0b in BGR
         status_text = "MEDIUM RISK: SPATIAL CONVERGENCE"
-    elif score >= threshold:
+    else:
         theme_bgr = (233, 165, 14)      # Sky Blue #0ea5e9 in BGR
         status_text = "LOW RISK: UNUSUAL MOTION DETECTED"
-    else:
-        theme_bgr = (129, 185, 16)      # Emerald Green #10b981 in BGR
-        status_text = "NOMINAL SURVEILLANCE ACTIVITY"
 
     # Extract & scale entity bounding boxes
     box_coords = []
@@ -582,23 +581,6 @@ def _build_safe_video_url(source_path: Path) -> Optional[str]:
     return None
 
 
-def _count_frame_graph_stats(
-    boxes: Optional[torch.Tensor],
-    dist_threshold: float,
-) -> Tuple[int, int]:
-    if boxes is None or len(boxes) == 0:
-        return 0, 0
-    boxes_np = boxes.detach().cpu().numpy() if isinstance(boxes, torch.Tensor) else np.asarray(boxes)
-    n_ent = int(len(boxes_np))
-    n_edges = 0
-    centers = ((boxes_np[:, :2] + boxes_np[:, 2:]) * 0.5) if n_ent > 0 else np.empty((0, 2))
-    for i in range(n_ent):
-        for j in range(i + 1, n_ent):
-            if float(np.hypot(centers[i, 0] - centers[j, 0], centers[i, 1] - centers[j, 1])) <= dist_threshold:
-                n_edges += 1
-    return n_ent, n_edges
-
-
 def _apply_threshold_to_result(res: dict, threshold: float) -> dict:
     """Return a copy of a cached analysis result with threshold-dependent fields recomputed."""
     thr = max(0.0, min(1.0, float(threshold)))
@@ -705,7 +687,9 @@ def process_video_inference(
         if isinstance(clip_graph_stats, list) and idx < len(clip_graph_stats) and isinstance(clip_graph_stats[idx], dict):
             st = clip_graph_stats[idx]
             sem_types = st.get("semantic_types")
-            if "num_entities" in st:
+            if "num_nodes" in st:
+                stat_entities = int(st["num_nodes"])
+            elif "num_entities" in st:
                 stat_entities = int(st["num_entities"])
             if "num_edges" in st:
                 stat_edges = int(st["num_edges"])

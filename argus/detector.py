@@ -9,7 +9,7 @@ Implements Module 3 of the ARGUS research design:
 
 from __future__ import annotations
 import logging
-from typing import List, Optional, Tuple
+from typing import List
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -20,17 +20,6 @@ logger = logging.getLogger(__name__)
 # ── COCO Class to ARGUS Semantic Type Mapping ──────────────────────────
 PERSON_CLASSES = {0}
 VEHICLE_CLASSES = {2, 3, 5, 7}          # car, motorcycle, bus, truck
-BAG_CLASSES = {24, 26, 28}              # backpack, handbag, suitcase
-WEAPON_CLASSES = {43}                   # knife
-
-
-def _semantic_type(cls_id: int) -> int:
-    """Map COCO class index to semantic type integer (0=person, 1=vehicle, 2=object)."""
-    if cls_id in PERSON_CLASSES:
-        return 0
-    if cls_id in VEHICLE_CLASSES:
-        return 1
-    return 2
 
 
 class DetectionResult:

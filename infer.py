@@ -41,14 +41,23 @@ def _iter_stream_chunks(
     if input_path.is_file() and input_path.suffix.lower() == '.pt':
         clip = torch.load(input_path, map_location='cpu', weights_only=True)
         if isinstance(clip, dict):
-            clip = clip.get('frames', clip.get('clip', list(clip.values())[0]))
+            if not clip:
+                raise ValueError(f"Empty tensor dictionary in file: {input_path}")
+            clip = clip.get('frames', clip.get('clip', next(iter(clip.values()))))
         if not isinstance(clip, torch.Tensor):
             clip = torch.tensor(clip)
         if clip.ndim == 4 and clip.shape[-1] in (1, 3) and clip.shape[1] not in (1, 3):
             clip = clip.permute(0, 3, 1, 2)
-        clip = clip.float()
-        if clip.numel() > 0 and clip.max() > 1.0:
-            clip = clip / 255.0
+        if clip.ndim != 4 or clip.shape[1] not in (1, 3):
+            raise ValueError(f"Unexpected tensor shape {tuple(clip.shape)} in {input_path}")
+        if clip.shape[1] == 1:
+            clip = clip.repeat(1, 3, 1, 1)
+        if not clip.is_floating_point():
+            clip = clip.float() / 255.0
+        else:
+            clip = clip.float()
+            if clip.numel() > 0 and clip.max() > 1.0:
+                clip = clip / 255.0
         if clip.shape[-2] != image_size or clip.shape[-1] != image_size:
             clip = F.interpolate(clip, size=(image_size, image_size), mode='bilinear', align_corners=False)
         for start in range(0, clip.shape[0], chunk_size):
@@ -66,7 +75,7 @@ def _iter_stream_chunks(
             if img is None:
                 continue
             if img.shape[0] != image_size or img.shape[1] != image_size:
-                interp = cv2.INTER_AREA if img.shape[0] > image_size else cv2.INTER_LINEAR
+                interp = cv2.INTER_AREA if (img.shape[0] > image_size or img.shape[1] > image_size) else cv2.INTER_LINEAR
                 img = cv2.resize(img, (image_size, image_size), interpolation=interp)
             rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
             buf.append(torch.from_numpy(rgb).permute(2, 0, 1))
@@ -90,7 +99,7 @@ def _iter_stream_chunks(
             if not ok:
                 break
             if frame.shape[0] != image_size or frame.shape[1] != image_size:
-                interp = cv2.INTER_AREA if frame.shape[0] > image_size else cv2.INTER_LINEAR
+                interp = cv2.INTER_AREA if (frame.shape[0] > image_size or frame.shape[1] > image_size) else cv2.INTER_LINEAR
                 frame = cv2.resize(frame, (image_size, image_size), interpolation=interp)
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             buf.append(torch.from_numpy(rgb).permute(2, 0, 1))

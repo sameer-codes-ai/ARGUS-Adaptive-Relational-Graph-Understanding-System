@@ -113,10 +113,15 @@ class ExplainabilityEngine:
 
         memory = getattr(self.model, "memory", None)
         has_memory = memory is not None and hasattr(memory, "bank")
+        has_bank_mask = memory is not None and hasattr(memory, "bank_mask")
         saved_bank = None
+        saved_bank_mask = None
         if has_memory:
             saved_bank = memory.bank.detach().clone() if memory.bank is not None else None
             memory.bank = None
+        if has_bank_mask:
+            saved_bank_mask = memory.bank_mask.detach().clone() if memory.bank_mask is not None else None
+            memory.bank_mask = None
 
         try:
             out = self.model(frames)
@@ -177,6 +182,8 @@ class ExplainabilityEngine:
         finally:
             if has_memory:
                 memory.bank = saved_bank
+            if has_bank_mask:
+                memory.bank_mask = saved_bank_mask
             self.model.zero_grad(set_to_none=True)
 
     # ── Temporal attention ────────────────────────────────────────────

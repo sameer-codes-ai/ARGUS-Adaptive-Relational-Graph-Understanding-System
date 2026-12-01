@@ -35,7 +35,7 @@ class ARGUSOutput:
     node_importance: Optional[List[List[torch.Tensor]]] = None
     valid_mask: Optional[torch.Tensor] = None
     topk_indices: Optional[List[List[torch.Tensor]]] = None
-    graph_stats: Optional[List[List[Dict[str, int]]]] = None
+    graph_stats: Optional[List[List[Dict[str, object]]]] = None
 
 
 class ARGUS(nn.Module):
@@ -145,9 +145,9 @@ class ARGUS(nn.Module):
         boxes: torch.Tensor,
         edges: Tuple[torch.Tensor, torch.Tensor],
         det_result,
-    ) -> Dict[str, int]:
+    ) -> Dict[str, object]:
         num_nodes = int(boxes.shape[0])
-        num_edges = int(edges[0].shape[0])
+        num_edges = int(edges[0].shape[0]) // 2
         if num_nodes == 0:
             return {
                 "num_nodes": 0,
@@ -155,12 +155,16 @@ class ARGUS(nn.Module):
                 "num_persons": 0,
                 "num_vehicles": 0,
                 "num_objects": 0,
+                "semantic_types": [],
             }
         sem_types = getattr(det_result, "semantic_types", None)
         if sem_types is not None and sem_types.numel() == num_nodes:
-            counts = torch.bincount(sem_types.clamp(0, 2).long(), minlength=3).cpu().tolist()
-            num_persons, num_vehicles, num_objects = int(counts[0]), int(counts[1]), int(counts[2])
+            sem_list = [int(v) for v in sem_types.clamp(0, 2).long().cpu().tolist()]
+            num_persons = sum(1 for v in sem_list if v == 0)
+            num_vehicles = sum(1 for v in sem_list if v == 1)
+            num_objects = sum(1 for v in sem_list if v == 2)
         else:
+            sem_list = [2] * num_nodes
             num_persons, num_vehicles, num_objects = 0, 0, num_nodes
         return {
             "num_nodes": num_nodes,
@@ -168,6 +172,7 @@ class ARGUS(nn.Module):
             "num_persons": num_persons,
             "num_vehicles": num_vehicles,
             "num_objects": num_objects,
+            "semantic_types": sem_list,
         }
 
     def _encode_frame_from_features(
@@ -212,25 +217,6 @@ class ARGUS(nn.Module):
         frame_token = pruned.sum(dim=1)
         stats = self._compute_graph_stats(boxes, edges, det_result)
         return frame_token, boxes, topk_scores, topk_idx, g_embed, graph_state, stats
-
-    def _encode_frame(self, frame: torch.Tensor, prev_boxes: Optional[torch.Tensor] = None):
-        if self.backbone is not None:
-            patches, feat_maps = self.backbone(frame)
-            active_feat_map = feat_maps[self.backbone.token_stage_idx]
-        else:
-            p = self.patch_proj(frame.unsqueeze(0))
-            patches = p.flatten(2).transpose(1, 2)
-            active_feat_map = p.squeeze(0)
-
-        det_result = self.graph_builder.detector(frame)
-        frame_token, boxes, topk_scores, _, g_embed, _, _ = self._encode_frame_from_features(
-            frame=frame,
-            patches=patches,
-            active_feat_map=active_feat_map,
-            det_result=det_result,
-            prev_boxes=prev_boxes,
-        )
-        return frame_token, boxes, topk_scores, g_embed
 
     def _validate_input(self, frames: torch.Tensor) -> Tuple[int, int]:
         if frames.ndim != 5:

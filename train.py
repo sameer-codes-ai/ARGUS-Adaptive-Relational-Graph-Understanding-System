@@ -409,7 +409,7 @@ def main():
         pre_state = pre_data['model'] if (isinstance(pre_data, dict) and 'model' in pre_data) else pre_data
         model_state = model.state_dict()
         matching = {k: v for k, v in pre_state.items() if k in model_state and model_state[k].shape == v.shape}
-        missing, unexpected = model.load_state_dict(matching, strict=False)
+        model.load_state_dict(matching, strict=False)
         print(f"  [OK] Initialized {len(matching)}/{len(model_state)} matching parameter tensors from {pre_path.name}.")
 
     if cfg['resume'] and checkpoint_data is not None:
@@ -560,7 +560,6 @@ def main():
         avg_epoch_duration = sum(epoch_durations) / len(epoch_durations)
         remaining_epochs = total_epochs - epoch
         estimated_remaining_time = avg_epoch_duration * remaining_epochs
-        total_elapsed = time.perf_counter() - training_start_time
 
         status_line = (
             f"Epoch [{epoch:02d}/{total_epochs:02d}] "

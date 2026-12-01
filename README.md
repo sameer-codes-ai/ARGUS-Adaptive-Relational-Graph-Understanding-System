@@ -1,7 +1,7 @@
 # ARGUS — Adaptive Relational Graph Understanding for Surveillance
 
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.1+-ee4c2c.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-37%20passed-success.svg)](tests/test_all_fixes.py)
+[![Tests](https://img.shields.io/badge/tests-38%20passed-success.svg)](tests/test_all_fixes.py)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](https://www.python.org/)
 
@@ -98,7 +98,7 @@ pip install -r requirements.txt
 
 ### 2. Run Tests
 
-Verify all 37 unit and integration tests across the complete dual-layer pipeline:
+Verify all 38 unit and integration tests across the complete dual-layer pipeline:
 
 ```powershell
 # Full suite (unit + integration)
@@ -329,7 +329,7 @@ ARGUS/
 │   ├── checkpoints/           # best.pt, latest.pt, training_history.json
 │   └── dashboard.html         # Interactive monitoring dashboard
 ├── scripts/                   # Dataset preparation scripts
-├── tests/                     # Test suite (37 passing unit & integration tests)
+├── tests/                     # Test suite (38 passing unit & integration tests)
 │   ├── test_argus.py
 │   ├── test_all_fixes.py
 │   └── test_inference_pipeline.py

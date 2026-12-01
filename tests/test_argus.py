@@ -1,4 +1,3 @@
-from pathlib import Path
 import torch
 from argus import (
     ARGUS,
@@ -15,7 +14,6 @@ from argus import (
     anomaly_loss,
     mil_ranking_loss,
     binary_metrics,
-    VideoManifest,
     SyntheticSurveillance
 )
 

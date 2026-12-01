@@ -8,12 +8,10 @@ Implements Module 2 of the ARGUS research design:
 
 from __future__ import annotations
 import logging
-import math
 import warnings
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 logger = logging.getLogger(__name__)
 
