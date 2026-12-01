@@ -7,7 +7,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 <style>
 :root {
   --bg-base: #080b11;
@@ -947,7 +947,7 @@ footer a:hover {
 
   <div class="header-telemetry-badge mono">
     <span>ENGINE: <strong>DUAL-LAYER E2E</strong></span>
-    <span>BENCHMARK: <strong>0.795 AUC</strong></span>
+    <span>MODEL: <strong id="headerModelBadge" title="%%MODEL_LABEL%%">%%MODEL_BADGE%%</strong></span>
     <span>MEMORY: <strong>CAUSAL BOUNDED</strong></span>
   </div>
 
@@ -962,7 +962,7 @@ footer a:hover {
       </svg>
       Research Paper
     </button>
-    <a class="hbtn" href="/outputs/dashboard_violence.html" target="_blank">
+    <a class="hbtn" id="auditReportLink" href="/api/report" target="_blank">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <line x1="18" y1="20" x2="18" y2="10"/>
         <line x1="12" y1="20" x2="12" y2="4"/>
@@ -1305,8 +1305,7 @@ footer a:hover {
   </p>
   
   <div style="margin-top:20px;display:flex;justify-content:flex-end;gap:10px">
-    <button class="hbtn" onclick="document.getElementById('paperModal').classList.remove('show')">Dismiss</button>
-    <a href="/docs/FinalPaper.md" target="_blank" class="hbtn" style="background:#3b82f6;color:#ffffff;border-color:#2563eb;font-weight:600">Open Full Paper</a>
+    <button class="hbtn" style="background:#3b82f6;color:#ffffff;border-color:#2563eb;font-weight:600" onclick="document.getElementById('paperModal').classList.remove('show')">Dismiss</button>
   </div>
 </div>
 </div>
@@ -1325,7 +1324,13 @@ let visionFps = 10;
 let activeThreshold = 0.35;
 let activePreset = 'violence_691';
 let chart = null;
+let currentAbortController = null;
+let analysisSeq = 0;
+let lastHighlightedIdx = -1;
+let visionPreloaded = false;
 
+const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+const ALLOWED_UPLOAD_EXTS = ['.mp4', '.avi', '.mov', '.webm'];
 const PRESETS = %%PRESETS_JSON%%;
 const nativeVideo = document.getElementById('nativeVideo');
 const frameImg = document.getElementById('frameImg');
@@ -1348,6 +1353,22 @@ function initVideoEvents() {
     isPlaying = false;
     updatePlayBtnState(false);
   });
+  nativeVideo.addEventListener('error', () => {
+    if (currentData && playerMode === 'video') {
+      setPlayerMode('vision');
+    }
+  });
+}
+
+function updateReportLink() {
+  const link = document.getElementById('auditReportLink');
+  if (!link) return;
+  const params = new URLSearchParams();
+  params.set('threshold', String(activeThreshold));
+  if (activePreset) {
+    params.set('preset_id', activePreset);
+  }
+  link.href = '/api/report?' + params.toString();
 }
 
 function updatePlayBtnState(playing) {
@@ -1369,6 +1390,7 @@ function selectPreset(id) {
   if (pObj) document.getElementById('feedTitle').textContent = pObj.title;
 
   document.getElementById('fileInfoPill').style.display = 'none';
+  updateReportLink();
   runAnalysis({preset_id: id, threshold: activeThreshold, frames: 24});
 }
 
@@ -1377,7 +1399,11 @@ function initUpload() {
   const dropBox = document.getElementById('playerBox');
 
   input.addEventListener('change', () => {
-    if (input.files && input.files.length > 0) handleFile(input.files[0]);
+    if (input.files && input.files.length > 0) {
+      const f = input.files[0];
+      input.value = '';
+      handleFile(f);
+    }
   });
 
   dropBox.addEventListener('dragover', e => {
@@ -1395,35 +1421,72 @@ function initUpload() {
 }
 
 function handleFile(file) {
+  if (!file) return;
+  const dotIdx = file.name.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? file.name.slice(dotIdx).toLowerCase() : '';
+  if (!ALLOWED_UPLOAD_EXTS.includes(ext)) {
+    alert('Unsupported video format "' + ext + '". Allowed: ' + ALLOWED_UPLOAD_EXTS.join(', '));
+    return;
+  }
+  if (file.size <= 0 || file.size > MAX_UPLOAD_BYTES) {
+    alert('File size must be between 1 byte and 100 MB.');
+    return;
+  }
+
+  activePreset = null;
+  updateReportLink();
   document.querySelectorAll('.pill').forEach(p => p.classList.remove('active'));
   const pill = document.getElementById('fileInfoPill');
-  pill.textContent = file.name + ' (' + (file.size/1024/1024).toFixed(1) + 'MB)';
+  pill.textContent = file.name + ' (' + (file.size / 1024 / 1024).toFixed(1) + 'MB)';
   pill.style.display = 'inline';
   document.getElementById('feedTitle').textContent = 'Upload: ' + file.name;
 
   const fd = new FormData();
   fd.append('video_file', file);
   fd.append('threshold', String(activeThreshold));
-  fd.append('frames', '32');
+  fd.append('frames', '24');
   runAnalysis(fd, true);
 }
 
 async function runAnalysis(payload, isFormData) {
+  if (currentAbortController) {
+    currentAbortController.abort();
+  }
+  currentAbortController = new AbortController();
+  const mySeq = ++analysisSeq;
+
   pauseAll();
   showLoading(true);
   try {
-    const opts = isFormData ? {method:'POST', body:payload} : {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)};
+    const opts = isFormData
+      ? {method: 'POST', body: payload, signal: currentAbortController.signal}
+      : {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload), signal: currentAbortController.signal};
     const res = await fetch('/api/analyze', opts);
+    if (!res.ok) {
+      let msg = 'HTTP ' + res.status;
+      try {
+        const errBody = await res.json();
+        if (errBody && errBody.message) msg = errBody.message;
+      } catch (_) {}
+      throw new Error(msg);
+    }
     const data = await res.json();
+    if (mySeq !== analysisSeq) return;
     if (data.status === 'success') {
       applyData(data);
     } else {
       alert('Analysis error: ' + (data.message || 'Unknown'));
     }
-  } catch(e) {
-    alert('Connection error: ' + e.message);
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    if (mySeq === analysisSeq) {
+      alert('Connection error: ' + e.message);
+    }
+  } finally {
+    if (mySeq === analysisSeq) {
+      showLoading(false);
+    }
   }
-  showLoading(false);
 }
 
 function applyData(d) {
@@ -1431,35 +1494,46 @@ function applyData(d) {
   frames = d.frames || [];
   timelinePoints = d.timeline || [];
   frameIdx = 0;
+  lastHighlightedIdx = -1;
+  visionPreloaded = false;
+
+  const btnVid = document.getElementById('btnModeVideo');
+  btnVid.disabled = !d.video_url;
+  btnVid.style.opacity = d.video_url ? '1' : '0.45';
+  btnVid.style.cursor = d.video_url ? 'pointer' : 'not-allowed';
 
   if (d.video_url) {
     nativeVideo.src = d.video_url;
     nativeVideo.load();
     setPlayerMode('video');
   } else {
+    nativeVideo.removeAttribute('src');
+    nativeVideo.load();
     setPlayerMode('vision');
   }
 
   updateVerdict(d.peak_score, d.mean_score);
 
+  const numEntities = (typeof d.num_entities === 'number') ? d.num_entities : 0;
+  const numEdges = (typeof d.num_edges === 'number') ? d.num_edges : 0;
+
   document.getElementById('metricFps').textContent = d.fps + ' FPS';
   document.getElementById('metricReduction').textContent = '-' + d.frame_reduction_pct + '%';
-  document.getElementById('techEntities').textContent = d.num_entities + ' Entities';
-  document.getElementById('techEdges').textContent = Math.max(1, Math.round(d.num_entities * 0.75)) + ' Pairs';
-  document.getElementById('techStride').textContent = (d.total_input_frames || 32) + ' Fr • ' + (d.native_fps || 25) + ' FPS';
+  document.getElementById('techEntities').textContent = numEntities + ' Entities';
+  document.getElementById('techEdges').textContent = numEdges + ' Pairs';
+  document.getElementById('techStride').textContent = (d.total_input_frames || 24) + ' Fr • ' + (d.native_fps || 25) + ' FPS';
   document.getElementById('techDecode').textContent = d.timings.decode_ms + ' ms';
-  document.getElementById('techInfer').textContent = (d.timings.infer_ms/1000).toFixed(2) + ' s';
-  document.getElementById('techTotal').textContent = (d.timings.total_ms/1000).toFixed(2) + ' s';
+  document.getElementById('techInfer').textContent = (d.timings.infer_ms / 1000).toFixed(2) + ' s';
+  document.getElementById('techTotal').textContent = (d.timings.total_ms / 1000).toFixed(2) + ' s';
 
   updateChartData();
+  updateReportLink();
 
   const dur = d.duration_sec || (frames.length ? frames[frames.length - 1].time_sec : 1);
   const scrubber = document.getElementById('scrubber');
   scrubber.min = 0;
   scrubber.max = dur;
   scrubber.value = 0;
-
-  frames.forEach(f => { const im = new Image(); im.src = f.data_url; });
 
   if (playerMode === 'video' && d.video_url) {
     nativeVideo.play().catch(() => {});
@@ -1480,44 +1554,59 @@ function updateVerdict(peakScore, meanScore) {
   mp.textContent = (peakScore * 100).toFixed(1) + '%';
   mm.textContent = (meanScore * 100).toFixed(1) + '%';
 
-  if (peakScore >= 0.75) {
-    vb.className = 'verdict-box threat';
-    vt.textContent = 'CRITICAL INCIDENT';
-    vt.style.color = 'var(--status-danger)';
-    dot.style.color = 'var(--status-danger)';
-    mp.style.color = 'var(--status-danger)';
-    vd.textContent = 'High-velocity physical altercation with anomalous kinetic disruption.';
-  } else if (peakScore >= 0.50) {
-    vb.className = 'verdict-box high';
-    vt.textContent = 'ELEVATED RISK CONFLICT';
-    vt.style.color = 'var(--status-warning)';
-    dot.style.color = 'var(--status-warning)';
-    mp.style.color = 'var(--status-warning)';
-    vd.textContent = 'Suspicious rapid spatial convergence or confrontational interaction.';
-  } else if (peakScore >= activeThreshold) {
-    vb.className = 'verdict-box elevated';
-    vt.textContent = 'MONITORED ANOMALY';
-    vt.style.color = 'var(--status-info)';
-    dot.style.color = 'var(--status-info)';
-    mp.style.color = 'var(--status-info)';
-    vd.textContent = 'Activity exceeding normal baseline threshold; telemetry actively monitored.';
-  } else {
+  if (peakScore < activeThreshold) {
     vb.className = 'verdict-box safe';
     vt.textContent = 'NOMINAL SURVEILLANCE';
     vt.style.color = 'var(--status-success)';
     dot.style.color = 'var(--status-success)';
     mp.style.color = 'var(--status-success)';
     vd.textContent = 'Pedestrian movements and spatial interactions within safe baseline limits.';
+  } else if (peakScore >= 0.90) {
+    vb.className = 'verdict-box threat';
+    vt.textContent = 'CRITICAL INCIDENT';
+    vt.style.color = 'var(--status-danger)';
+    dot.style.color = 'var(--status-danger)';
+    mp.style.color = 'var(--status-danger)';
+    vd.textContent = 'High-velocity physical altercation with anomalous kinetic disruption.';
+  } else if (peakScore >= 0.80) {
+    vb.className = 'verdict-box threat';
+    vt.textContent = 'HIGH RISK CONFLICT';
+    vt.style.color = 'var(--status-danger)';
+    dot.style.color = 'var(--status-danger)';
+    mp.style.color = 'var(--status-danger)';
+    vd.textContent = 'Severe confrontational interaction or kinetic anomaly detected.';
+  } else if (peakScore >= 0.65) {
+    vb.className = 'verdict-box high';
+    vt.textContent = 'MEDIUM RISK CONFLICT';
+    vt.style.color = 'var(--status-warning)';
+    dot.style.color = 'var(--status-warning)';
+    mp.style.color = 'var(--status-warning)';
+    vd.textContent = 'Suspicious rapid spatial convergence or confrontational interaction.';
+  } else {
+    vb.className = 'verdict-box elevated';
+    vt.textContent = 'LOW RISK ANOMALY';
+    vt.style.color = 'var(--status-info)';
+    dot.style.color = 'var(--status-info)';
+    mp.style.color = 'var(--status-info)';
+    vd.textContent = 'Activity exceeding normal baseline threshold; telemetry actively monitored.';
   }
 }
 
 function setThreshold(val) {
   activeThreshold = val;
   document.getElementById('threshLabel').textContent = val.toFixed(2) + (Math.abs(val - 0.35) < 1e-3 ? ' (Calibrated)' : '');
+  updateReportLink();
 
   if (currentData) {
+    currentData.is_anomaly = currentData.peak_score >= activeThreshold;
     updateVerdict(currentData.peak_score, currentData.mean_score);
     if (chart && chart.data.datasets.length > 1) {
+      const isAnom = currentData.peak_score >= activeThreshold;
+      const cColor = isAnom ? '#f43f5e' : '#10b981';
+      const cBg = isAnom ? 'rgba(244, 63, 94, 0.12)' : 'rgba(16, 185, 129, 0.12)';
+      chart.data.datasets[0].borderColor = cColor;
+      chart.data.datasets[0].backgroundColor = cBg;
+      chart.data.datasets[0].pointBackgroundColor = cColor;
       chart.data.datasets[1].data = Array(chart.data.labels.length).fill(val);
       chart.data.datasets[1].label = 'Threshold (' + val.toFixed(2) + ')';
       chart.update('none');
@@ -1529,27 +1618,61 @@ function setThreshold(val) {
   }
 }
 
+function _preloadVisionFramesOnce() {
+  if (visionPreloaded || !frames.length) return;
+  visionPreloaded = true;
+  frames.forEach(f => { const im = new Image(); im.src = f.data_url; });
+}
+
+function _closestFrameIdxForTime(t) {
+  if (!frames.length) return 0;
+  let bestIdx = 0;
+  let minDiff = Infinity;
+  frames.forEach((f, idx) => {
+    const diff = Math.abs((f.time_sec || 0) - t);
+    if (diff < minDiff) { minDiff = diff; bestIdx = idx; }
+  });
+  return bestIdx;
+}
+
 function setPlayerMode(mode) {
+  if (mode === 'video' && (!currentData || !currentData.video_url)) {
+    mode = 'vision';
+  }
+  const prevMode = playerMode;
   playerMode = mode;
   document.getElementById('btnModeVideo').classList.toggle('active', mode === 'video');
   document.getElementById('btnModeVision').classList.toggle('active', mode === 'vision');
 
   const placeholder = document.getElementById('placeholder');
   const liveHud = document.getElementById('liveHud');
+  lastHighlightedIdx = -1;
 
   if (mode === 'video' && currentData && currentData.video_url) {
     pauseVision();
+    if (prevMode === 'vision' && frames[frameIdx]) {
+      const targetTime = frames[frameIdx].time_sec || 0;
+      if (isFinite(targetTime)) {
+        try { nativeVideo.currentTime = targetTime; } catch (_) {}
+      }
+      document.getElementById('techEntities').textContent = (currentData.num_entities || 0) + ' Entities';
+      document.getElementById('techEdges').textContent = (currentData.num_edges || 0) + ' Pairs';
+    }
     frameImg.style.display = 'none';
     nativeVideo.style.display = 'block';
     liveHud.style.display = 'flex';
     placeholder.style.display = 'none';
     nativeVideo.play().catch(() => {});
   } else {
+    if (prevMode === 'video' && nativeVideo.src && frames.length) {
+      frameIdx = _closestFrameIdxForTime(nativeVideo.currentTime || 0);
+    }
     nativeVideo.pause();
     nativeVideo.style.display = 'none';
     liveHud.style.display = 'none';
     frameImg.style.display = 'block';
     placeholder.style.display = 'none';
+    _preloadVisionFramesOnce();
     showFrame(frameIdx);
     playVision();
   }
@@ -1613,25 +1736,30 @@ function updateLiveHud(score) {
 
   bar.style.width = Math.min(100, Math.max(0, score * 100)) + '%';
 
-  if (score >= 0.75) {
+  if (score < activeThreshold) {
+    badge.className = 'live-hud-badge safe mono';
+    badge.textContent = 'NOMINAL: ' + pct + '%';
+    bar.style.backgroundColor = 'var(--status-success)';
+    pbox.classList.remove('alert-flash');
+  } else if (score >= 0.90) {
     badge.className = 'live-hud-badge critical mono';
     badge.textContent = 'CRITICAL: ' + pct + '%';
     bar.style.backgroundColor = 'var(--status-danger)';
     pbox.classList.add('alert-flash');
-  } else if (score >= 0.50) {
-    badge.className = 'live-hud-badge high mono';
+  } else if (score >= 0.80) {
+    badge.className = 'live-hud-badge critical mono';
     badge.textContent = 'HIGH RISK: ' + pct + '%';
+    bar.style.backgroundColor = 'var(--status-danger)';
+    pbox.classList.add('alert-flash');
+  } else if (score >= 0.65) {
+    badge.className = 'live-hud-badge high mono';
+    badge.textContent = 'MEDIUM RISK: ' + pct + '%';
     bar.style.backgroundColor = 'var(--status-warning)';
     pbox.classList.remove('alert-flash');
-  } else if (score >= activeThreshold) {
-    badge.className = 'live-hud-badge elevated mono';
-    badge.textContent = 'ELEVATED: ' + pct + '%';
-    bar.style.backgroundColor = 'var(--status-info)';
-    pbox.classList.remove('alert-flash');
   } else {
-    badge.className = 'live-hud-badge safe mono';
-    badge.textContent = 'NOMINAL: ' + pct + '%';
-    bar.style.backgroundColor = 'var(--status-success)';
+    badge.className = 'live-hud-badge elevated mono';
+    badge.textContent = 'LOW RISK: ' + pct + '%';
+    bar.style.backgroundColor = 'var(--status-info)';
     pbox.classList.remove('alert-flash');
   }
 }
@@ -1650,7 +1778,15 @@ function showFrame(i) {
     String(frameIdx + 1).padStart(2, '0') + ' / ' + String(frames.length).padStart(2, '0');
   document.getElementById('timeTag').textContent = f.time_str || '00:00.0';
 
-  if (chart) {
+  if (typeof f.num_entities === 'number') {
+    document.getElementById('techEntities').textContent = f.num_entities + ' Entities';
+  }
+  if (typeof f.num_edges === 'number') {
+    document.getElementById('techEdges').textContent = f.num_edges + ' Pairs';
+  }
+
+  if (chart && frameIdx !== lastHighlightedIdx) {
+    lastHighlightedIdx = frameIdx;
     chart.data.datasets[0].pointRadius = frames.map((_, j) => j === frameIdx ? 5 : 2);
     chart.update('none');
   }
@@ -1715,13 +1851,7 @@ function seekScrubber(val) {
     nativeVideo.currentTime = val;
   } else {
     pauseVision();
-    let bestIdx = 0;
-    let minDiff = Infinity;
-    frames.forEach((f, idx) => {
-      const diff = Math.abs((f.time_sec || 0) - val);
-      if (diff < minDiff) { minDiff = diff; bestIdx = idx; }
-    });
-    showFrame(bestIdx);
+    showFrame(_closestFrameIdxForTime(val));
   }
 }
 
@@ -1750,6 +1880,8 @@ function highlightChartAtTime(t) {
     const diff = Math.abs(p.time - t);
     if (diff < minDiff) { minDiff = diff; bestIdx = idx; }
   });
+  if (bestIdx === lastHighlightedIdx) return;
+  lastHighlightedIdx = bestIdx;
   chart.data.datasets[0].pointRadius = timelinePoints.map((_, j) => j === bestIdx ? 5 : 2);
   chart.update('none');
 }
@@ -1759,7 +1891,7 @@ function updateChartData() {
   const pts = timelinePoints.length ? timelinePoints : frames.map(f => ({time: f.time_sec || 0, score: f.score}));
   const labels = pts.map(p => p.time.toFixed(1) + 's');
   const scores = pts.map(p => p.score);
-  const isAnom = currentData ? currentData.is_anomaly : false;
+  const isAnom = currentData ? (currentData.peak_score >= activeThreshold) : false;
   const cColor = isAnom ? '#f43f5e' : '#10b981';
   const cBg = isAnom ? 'rgba(244, 63, 94, 0.12)' : 'rgba(16, 185, 129, 0.12)';
 
@@ -1774,6 +1906,7 @@ function updateChartData() {
 }
 
 function initChart() {
+  if (typeof Chart === 'undefined') return;
   const ctx = document.getElementById('chartCanvas').getContext('2d');
   chart = new Chart(ctx, {
     type: 'line',

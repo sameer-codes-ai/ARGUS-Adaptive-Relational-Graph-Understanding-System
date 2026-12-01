@@ -15,9 +15,12 @@ Features:
 
 from __future__ import annotations
 from dataclasses import dataclass, asdict
+from datetime import datetime, timezone
 from enum import Enum
+import html
 import json
 from pathlib import Path
+import threading
 import time
 from typing import Callable, Dict, List, Optional
 
@@ -43,6 +46,7 @@ class AlertEvent:
     num_person_interactions: int
     is_anomaly: bool
     summary: str
+    threshold: float = 0.5
 
     def to_dict(self) -> Dict:
         d = asdict(self)
@@ -62,11 +66,12 @@ class AlertDispatcher:
         log_file: Optional[Path] = None,
         callbacks: Optional[List[Callable[[AlertEvent], None]]] = None
     ):
-        self.threshold = threshold
-        self.cooldown_seconds = cooldown_seconds
+        self.threshold = float(threshold)
+        self.cooldown_seconds = float(cooldown_seconds)
         self.log_file = Path(log_file) if log_file else None
         self.callbacks = callbacks or []
-        self._last_alert_time: float = 0.0
+        self._last_alert_time: float = float('-inf')
+        self._lock = threading.Lock()
 
         if self.log_file:
             self.log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -88,7 +93,9 @@ class AlertDispatcher:
         video_source: str,
         timeline_scores: List[float],
         keyframe_indices: List[int],
-        boxes_per_frame: Optional[List[List]] = None
+        boxes_per_frame: Optional[List[List]] = None,
+        person_count: Optional[int] = None,
+        semantic_types_per_frame: Optional[List] = None,
     ) -> Optional[AlertEvent]:
         """
         Evaluate scores and dispatch an alert if threshold is breached and cooldown has elapsed.
@@ -101,9 +108,29 @@ class AlertDispatcher:
         is_anomaly = peak_score >= self.threshold
         severity = self.compute_severity(peak_score)
         now = time.time()
+        mono_now = time.monotonic()
 
         total_boxes = sum(len(b) for b in boxes_per_frame) if boxes_per_frame else 0
-        person_count = total_boxes // 2  # heuristic approximation
+        if person_count is not None:
+            resolved_person_count = max(0, int(person_count))
+        elif semantic_types_per_frame is not None:
+            resolved_person_count = 0
+            for sem in semantic_types_per_frame:
+                if sem is None:
+                    continue
+                if hasattr(sem, 'tolist'):
+                    sem = sem.tolist()
+                resolved_person_count += sum(1 for t in sem if int(t) == 0)
+        elif boxes_per_frame is not None:
+            resolved_person_count = 0
+            for item in boxes_per_frame:
+                sem = getattr(item, 'semantic_types', None)
+                if sem is not None:
+                    if hasattr(sem, 'tolist'):
+                        sem = sem.tolist()
+                    resolved_person_count += sum(1 for t in sem if int(t) == 0)
+        else:
+            resolved_person_count = 0
 
         event = AlertEvent(
             timestamp=now,
@@ -114,25 +141,28 @@ class AlertDispatcher:
             keyframe_indices=keyframe_indices,
             timeline_scores=[round(s, 4) for s in timeline_scores],
             num_detected_objects=total_boxes,
-            num_person_interactions=person_count,
+            num_person_interactions=resolved_person_count,
             is_anomaly=is_anomaly,
-            summary=f"[{severity.value}] Anomaly detected (Peak: {peak_score:.2f}) on {Path(video_source).name}"
+            summary=f"[{severity.value}] {'Anomaly detected' if is_anomaly else 'Nominal activity'} (Peak: {peak_score:.2f}) on {Path(video_source).name}",
+            threshold=self.threshold,
         )
 
-        # Dispatch if anomalous and cooldown satisfied
+        # Dispatch only if anomalous and cooldown has elapsed
         if is_anomaly:
-            if (now - self._last_alert_time) >= self.cooldown_seconds:
-                self._last_alert_time = now
-                self._notify(event)
-        else:
-            self._notify(event)
+            with self._lock:
+                if (mono_now - self._last_alert_time) >= self.cooldown_seconds:
+                    self._last_alert_time = mono_now
+                    self._notify(event)
 
         return event
 
     def _notify(self, event: AlertEvent) -> None:
         if self.log_file:
-            with open(self.log_file, 'a', encoding='utf-8') as f:
-                f.write(json.dumps(event.to_dict()) + "\n")
+            try:
+                with open(self.log_file, 'a', encoding='utf-8') as f:
+                    f.write(json.dumps(event.to_dict()) + "\n")
+            except OSError as e:
+                print(f"[AlertDispatcher] Log write error: {e}")
 
         for cb in self.callbacks:
             try:
@@ -141,27 +171,32 @@ class AlertDispatcher:
                 print(f"[AlertDispatcher] Callback error: {e}")
 
 
-def generate_dashboard_html(
+def render_dashboard_html(
     event: AlertEvent,
-    output_path: Path,
     fps: float = 30.0,
     latency_ms: float = 33.3
-) -> Path:
+) -> str:
     """
-    Generate an interactive, self-contained HTML monitoring dashboard.
+    Render an interactive, self-contained HTML monitoring dashboard string.
     """
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
     status_color = "#f43f5e" if event.is_anomaly else "#10b981"
     status_bg = "rgba(244, 63, 94, 0.12)" if event.is_anomaly else "rgba(16, 185, 129, 0.12)"
     status_border = "rgba(244, 63, 94, 0.28)" if event.is_anomaly else "rgba(16, 185, 129, 0.28)"
     status_text = "ANOMALOUS INCIDENT DETECTED" if event.is_anomaly else "NOMINAL SURVEILLANCE ACTIVITY"
 
-    labels_json = json.dumps([f"KF {kf}" for kf in event.keyframe_indices])
-    scores_json = json.dumps(event.timeline_scores)
+    thr = float(getattr(event, "threshold", 0.5))
+    thr_str = f"{thr:.2f}"
+    ts_str = datetime.fromtimestamp(float(event.timestamp), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-    html_content = f"""<!DOCTYPE html>
+    esc_severity = html.escape(str(event.severity.value), quote=True)
+    esc_status_text = html.escape(status_text, quote=True)
+    esc_video_source = html.escape(str(event.video_source), quote=True)
+    esc_timestamp = html.escape(ts_str, quote=True)
+
+    labels_json = json.dumps([f"KF {kf}" for kf in event.keyframe_indices]).replace("</", r"<\/")
+    scores_json = json.dumps(event.timeline_scores).replace("</", r"<\/")
+
+    return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -170,7 +205,7 @@ def generate_dashboard_html(
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
     <style>
         :root {{
             --bg-base: #080b11;
@@ -263,6 +298,16 @@ def generate_dashboard_html(
         .meta-list strong {{
             color: var(--text-primary);
         }}
+        .chart-fallback {{
+            display: none;
+            padding: 20px;
+            text-align: center;
+            color: var(--text-secondary);
+            font-size: 12px;
+            font-family: 'JetBrains Mono', monospace;
+            border: 1px dashed var(--border);
+            border-radius: 8px;
+        }}
     </style>
 </head>
 <body>
@@ -275,7 +320,7 @@ def generate_dashboard_html(
                 </div>
             </div>
             <div class="badge" style="background: {status_bg}; color: {status_color}; border: 1px solid {status_border};">
-                {event.severity.value} &bull; {status_text}
+                {esc_severity} &bull; {esc_status_text}
             </div>
         </div>
 
@@ -301,74 +346,99 @@ def generate_dashboard_html(
         <div class="chart-container">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
                 <span style="font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.5px;color:var(--text-tertiary)">Causal Anomaly Probability Curve</span>
-                <span style="font-size:11px;color:var(--text-tertiary);font-family:'JetBrains Mono',monospace">Decision Threshold: 0.50</span>
+                <span style="font-size:11px;color:var(--text-tertiary);font-family:'JetBrains Mono',monospace">Decision Threshold: {thr_str}</span>
             </div>
             <canvas id="timelineChart" height="80"></canvas>
+            <div id="chartFallback" class="chart-fallback">Chart rendering unavailable (offline CDN). Scores: {html.escape(scores_json, quote=True)}</div>
         </div>
 
         <div class="card">
-            <div class="card-label">Stream Telemetry & Metadata</div>
+            <div class="card-label">Stream Telemetry &amp; Metadata</div>
             <div class="meta-list">
-                <div><strong>Source Stream:</strong> {event.video_source}</div>
-                <div><strong>Detected Entities:</strong> {event.num_detected_objects} bounding boxes</div>
+                <div><strong>Timestamp:</strong> {esc_timestamp}</div>
+                <div><strong>Source Stream:</strong> {esc_video_source}</div>
+                <div><strong>Detected Entities:</strong> {int(event.num_detected_objects)} bounding boxes</div>
                 <div><strong>Inference Latency:</strong> {latency_ms:.1f} ms / clip</div>
-                <div><strong>Classification Verdict:</strong> <span style="color: {status_color}; font-weight: 600;">{status_text}</span></div>
+                <div><strong>Classification Verdict:</strong> <span style="color: {status_color}; font-weight: 600;">{esc_status_text}</span></div>
             </div>
         </div>
     </div>
 
     <script>
-        const ctx = document.getElementById('timelineChart').getContext('2d');
-        new Chart(ctx, {{
-            type: 'line',
-            data: {{
-                labels: {labels_json},
-                datasets: [
-                    {{
-                        label: 'Anomaly Score',
-                        data: {scores_json},
-                        borderColor: '{status_color}',
-                        backgroundColor: '{status_bg}',
-                        borderWidth: 2,
-                        fill: true,
-                        tension: 0.25,
-                        pointRadius: 3,
-                        pointHoverRadius: 6
-                    }},
-                    {{
-                        label: 'Decision Threshold (0.50)',
-                        data: Array({len(event.timeline_scores)}).fill(0.5),
-                        borderColor: '#f59e0b',
-                        borderDash: [4, 4],
-                        borderWidth: 1.5,
-                        pointRadius: 0,
-                        fill: false
-                    }}
-                ]
-            }},
-            options: {{
-                responsive: true,
-                scales: {{
-                    y: {{
-                        min: 0,
-                        max: 1.0,
-                        grid: {{ color: 'rgba(255, 255, 255, 0.04)' }},
-                        ticks: {{ color: '#64748b', font: {{ family: "'JetBrains Mono', monospace", size: 9 }} }}
-                    }},
-                    x: {{
-                        grid: {{ color: 'rgba(255, 255, 255, 0.04)' }},
-                        ticks: {{ color: '#64748b', font: {{ family: "'JetBrains Mono', monospace", size: 9 }} }}
-                    }}
-                }},
-                plugins: {{
-                    legend: {{ labels: {{ color: '#94a3b8', font: {{ family: "'Inter', sans-serif", size: 10 }} }} }}
-                }}
+        (function() {{
+            const canvas = document.getElementById('timelineChart');
+            const fallback = document.getElementById('chartFallback');
+            if (typeof Chart === 'undefined' || !canvas) {{
+                if (canvas) canvas.style.display = 'none';
+                if (fallback) fallback.style.display = 'block';
+                return;
             }}
-        }});
+            const ctx = canvas.getContext('2d');
+            new Chart(ctx, {{
+                type: 'line',
+                data: {{
+                    labels: {labels_json},
+                    datasets: [
+                        {{
+                            label: 'Anomaly Score',
+                            data: {scores_json},
+                            borderColor: '{status_color}',
+                            backgroundColor: '{status_bg}',
+                            borderWidth: 2,
+                            fill: true,
+                            tension: 0.25,
+                            pointRadius: 3,
+                            pointHoverRadius: 6
+                        }},
+                        {{
+                            label: 'Decision Threshold ({thr_str})',
+                            data: Array({len(event.timeline_scores)}).fill({thr}),
+                            borderColor: '#f59e0b',
+                            borderDash: [4, 4],
+                            borderWidth: 1.5,
+                            pointRadius: 0,
+                            fill: false
+                        }}
+                    ]
+                }},
+                options: {{
+                    responsive: true,
+                    scales: {{
+                        y: {{
+                            min: 0,
+                            max: 1.0,
+                            grid: {{ color: 'rgba(255, 255, 255, 0.04)' }},
+                            ticks: {{ color: '#64748b', font: {{ family: "'JetBrains Mono', monospace", size: 9 }} }}
+                        }},
+                        x: {{
+                            grid: {{ color: 'rgba(255, 255, 255, 0.04)' }},
+                            ticks: {{ color: '#64748b', font: {{ family: "'JetBrains Mono', monospace", size: 9 }} }}
+                        }}
+                    }},
+                    plugins: {{
+                        legend: {{ labels: {{ color: '#94a3b8', font: {{ family: "'Inter', sans-serif", size: 10 }} }} }}
+                    }}
+                }}
+            }});
+        }})();
     </script>
 </body>
 </html>
 """
+
+
+def generate_dashboard_html(
+    event: AlertEvent,
+    output_path: Path,
+    fps: float = 30.0,
+    latency_ms: float = 33.3
+) -> Path:
+    """
+    Generate an interactive, self-contained HTML monitoring dashboard.
+    """
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    html_content = render_dashboard_html(event, fps=fps, latency_ms=latency_ms)
     with open(output_path, 'w', encoding='utf-8') as f:
         f.write(html_content)
 
