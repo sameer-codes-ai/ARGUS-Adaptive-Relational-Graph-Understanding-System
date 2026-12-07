@@ -1635,6 +1635,16 @@ function _closestFrameIdxForTime(t) {
   return bestIdx;
 }
 
+function updateSceneGraphCard(f) {
+  if (!f) return;
+  if (typeof f.num_entities === 'number') {
+    document.getElementById('techEntities').textContent = f.num_entities + ' Entities';
+  }
+  if (typeof f.num_edges === 'number') {
+    document.getElementById('techEdges').textContent = f.num_edges + ' Pairs';
+  }
+}
+
 function setPlayerMode(mode) {
   if (mode === 'video' && (!currentData || !currentData.video_url)) {
     mode = 'vision';
@@ -1655,8 +1665,7 @@ function setPlayerMode(mode) {
       if (isFinite(targetTime)) {
         try { nativeVideo.currentTime = targetTime; } catch (_) {}
       }
-      document.getElementById('techEntities').textContent = (currentData.num_entities || 0) + ' Entities';
-      document.getElementById('techEdges').textContent = (currentData.num_edges || 0) + ' Pairs';
+      updateSceneGraphCard(frames[frameIdx]);
     }
     frameImg.style.display = 'none';
     nativeVideo.style.display = 'block';
@@ -1698,6 +1707,9 @@ function onVideoTimeUpdate() {
   const score = getScoreAtTime(cur);
   updateLiveHud(score);
   highlightChartAtTime(cur);
+  if (frames.length) {
+    updateSceneGraphCard(frames[_closestFrameIdxForTime(cur)]);
+  }
 }
 
 function onVideoEnded() {
@@ -1778,12 +1790,7 @@ function showFrame(i) {
     String(frameIdx + 1).padStart(2, '0') + ' / ' + String(frames.length).padStart(2, '0');
   document.getElementById('timeTag').textContent = f.time_str || '00:00.0';
 
-  if (typeof f.num_entities === 'number') {
-    document.getElementById('techEntities').textContent = f.num_entities + ' Entities';
-  }
-  if (typeof f.num_edges === 'number') {
-    document.getElementById('techEdges').textContent = f.num_edges + ' Pairs';
-  }
+  updateSceneGraphCard(f);
 
   if (chart && frameIdx !== lastHighlightedIdx) {
     lastHighlightedIdx = frameIdx;

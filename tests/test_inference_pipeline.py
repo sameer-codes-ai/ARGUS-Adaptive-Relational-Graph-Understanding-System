@@ -29,7 +29,10 @@ def test_inference_pipeline():
     for sample_path in sample_paths:
         res = web_demo.process_video_inference(sample_path, threshold=0.35, frames=24)
         assert res["status"] == "success"
-        assert res["video_url"] == f"/demo_samples/{sample_path.name}"
+        assert (
+            res["video_url"] == f"/demo_samples/{sample_path.name}"
+            or res["video_url"].startswith(f"/outputs/web_video_cache/{sample_path.stem}_")
+        )
         assert res["duration_sec"] > 0
         assert res["native_fps"] > 0
         assert res["fps"] > 0

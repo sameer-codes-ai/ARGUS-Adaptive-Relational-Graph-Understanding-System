@@ -570,10 +570,74 @@ def _decode_clip_and_display(
         cap.release()
 
 
+_BROWSER_NATIVE_FOURCCS = frozenset({'h264', 'avc1', 'vp80', 'vp90', 'av01'})
+
+
+def _ensure_browser_playable_video(source_path: Path) -> Path:
+    """Return a browser-playable (.mp4 H.264/VP8/VP9/AV1 or .webm) path, transcoding FMP4/AVI/MOV to VP8 WebM if needed."""
+    if not source_path.is_file():
+        return source_path
+
+    cap = cv2.VideoCapture(str(source_path))
+    if not cap.isOpened():
+        cap.release()
+        return source_path
+
+    try:
+        fc = int(cap.get(cv2.CAP_PROP_FOURCC))
+        fourcc = "".join(chr((fc >> (8 * i)) & 0xFF) for i in range(4)).lower()
+        if source_path.suffix.lower() in ('.mp4', '.webm') and fourcc in _BROWSER_NATIVE_FOURCCS:
+            return source_path
+
+        st = source_path.stat()
+        cache_dir = (BASE_DIR / 'outputs/web_video_cache').resolve()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cached_webm = cache_dir / f"{source_path.stem}_{st.st_size}.webm"
+        if cached_webm.is_file() and cached_webm.stat().st_size > 0:
+            return cached_webm
+
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if fps <= 0.0 or fps > 120.0:
+            fps = 25.0
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if w <= 0 or h <= 0:
+            return source_path
+
+        tmp_webm = cached_webm.with_suffix('.tmp.webm')
+        writer = cv2.VideoWriter(str(tmp_webm), cv2.VideoWriter_fourcc(*'VP80'), fps, (w, h))
+        if not writer.isOpened():
+            writer.release()
+            return source_path
+        written = 0
+        try:
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                writer.write(frame)
+                written += 1
+        finally:
+            writer.release()
+
+        if written > 0 and tmp_webm.is_file() and tmp_webm.stat().st_size > 0:
+            tmp_webm.replace(cached_webm)
+            return cached_webm
+        if tmp_webm.exists():
+            tmp_webm.unlink(missing_ok=True)
+    finally:
+        cap.release()
+
+    return source_path
+
+
 def _build_safe_video_url(source_path: Path) -> Optional[str]:
-    if not source_path.is_file() or source_path.suffix.lower() not in ('.mp4', '.webm'):
+    if not source_path.is_file():
         return None
-    resolved_src = source_path.resolve()
+    playable_path = _ensure_browser_playable_video(source_path)
+    if not playable_path.is_file() or playable_path.suffix.lower() not in ('.mp4', '.webm'):
+        return None
+    resolved_src = playable_path.resolve()
     for root_name in ('demo_samples', 'outputs'):
         root_dir = ALLOWED_STATIC_ROOTS[root_name]
         if resolved_src.is_relative_to(root_dir):
