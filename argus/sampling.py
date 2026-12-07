@@ -18,10 +18,11 @@ import torch.nn.functional as F
 
 
 class AdaptiveSampler(nn.Module):
-    def __init__(self, threshold: float = 0.12, max_gap: int = 4):
+    def __init__(self, threshold: float = 0.12, max_gap: int = 4, uniform_sampling: bool = False):
         super().__init__()
         self.threshold = threshold
         self.max_gap = max_gap
+        self.uniform_sampling = bool(uniform_sampling)
 
     def importance_scores(self, frames: torch.Tensor) -> torch.Tensor:
         b, t = frames.shape[:2]
@@ -68,6 +69,10 @@ class AdaptiveSampler(nn.Module):
         b, t = frames.shape[:2]
         if t <= 0:
             raise ValueError(f"frames must have T >= 1, got T={t}")
+        if self.uniform_sampling:
+            selected_batches = [torch.arange(t, device=frames.device, dtype=torch.long) for _ in range(b)]
+            scores = torch.ones((b, t), device=frames.device, dtype=torch.float32)
+            return selected_batches, scores
         scores = self.importance_scores(frames)
         above_mask = (scores >= self.threshold).cpu().tolist()
         selected_batches = []
@@ -94,6 +99,8 @@ class AdaptiveSampler(nn.Module):
         based on spatial movement velocity and temporal entropy.
         """
         b = len(selected_batches)
+        if self.uniform_sampling:
+            return torch.ones((b, max_t), device=scores.device, dtype=scores.dtype)
         mod_weights = torch.full((b, max_t), 0.5, device=scores.device, dtype=scores.dtype)
         for i in range(b):
             chosen = selected_batches[i]

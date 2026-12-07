@@ -29,6 +29,11 @@ class ARGUSConfig:
     detector_confidence: float = 0.3
     # ── Outer layer: RoI node features ──
     node_visual_dim: int = 0  # Set > 0 to append RoI features to graph nodes
+    # ── Ablation / component toggles ──
+    use_graph: bool = True
+    use_edge_attrs: bool = True
+    uniform_sampling: bool = False
+    use_memory: bool = True
 
     def __post_init__(self) -> None:
         if self.image_size <= 0:

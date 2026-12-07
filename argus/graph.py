@@ -352,15 +352,27 @@ class EdgeGAT(nn.Module):
     Edge-Conditioned Multi-Head Graph Attention Network.
     Fully vectorized with PyTorch scatter operations for fast training and inference.
     """
-    def __init__(self, in_dim: int = 6, edge_dim: int = 4, out_dim: int = 128, heads: int = 4):
+    def __init__(
+        self,
+        in_dim: int = 6,
+        edge_dim: int = 4,
+        out_dim: int = 128,
+        heads: int = 4,
+        use_edge_attrs: bool = True,
+    ):
         super().__init__()
         if out_dim <= 0 or heads <= 0 or out_dim % heads != 0:
             raise ValueError(f"out_dim ({out_dim}) must be > 0 and divisible by heads ({heads})")
         self.heads = heads
         self.head_dim = out_dim // heads
+        self.use_edge_attrs = bool(use_edge_attrs)
         self.proj = nn.Linear(in_dim, out_dim)
-        self.edge_proj = nn.Linear(edge_dim, out_dim)
-        self.attn = nn.Parameter(torch.randn(heads, self.head_dim * 2 + self.head_dim))
+        if self.use_edge_attrs:
+            self.edge_proj = nn.Linear(edge_dim, out_dim)
+            self.attn = nn.Parameter(torch.randn(heads, self.head_dim * 3))
+        else:
+            self.edge_proj = None
+            self.attn = nn.Parameter(torch.randn(heads, self.head_dim * 2))
         nn.init.xavier_uniform_(self.attn)
         self.out_proj = nn.Linear(out_dim, out_dim)
 
@@ -381,11 +393,14 @@ class EdgeGAT(nn.Module):
             proj_out = self.out_proj(h_res)
             return proj_out + h_res.to(dtype=proj_out.dtype)
 
-        e_feat = self.edge_proj(edge_attr.to(dtype=h.dtype)).view(-1, self.heads, self.head_dim)
-
         h_src = h.index_select(0, src)
         h_dst = h.index_select(0, dst)
-        combined = torch.cat([h_src, h_dst, e_feat.to(dtype=h.dtype)], dim=-1)
+        if self.use_edge_attrs and self.edge_proj is not None:
+            e_feat = self.edge_proj(edge_attr.to(dtype=h.dtype)).view(-1, self.heads, self.head_dim)
+            combined = torch.cat([h_src, h_dst, e_feat], dim=-1)
+        else:
+            e_feat = None
+            combined = torch.cat([h_src, h_dst], dim=-1)
         logits = (combined * self.attn.unsqueeze(0).to(dtype=combined.dtype)).sum(dim=-1)
         logits = F.leaky_relu(logits, 0.2)
 
@@ -403,7 +418,7 @@ class EdgeGAT(nn.Module):
 
         alpha = (exp_logits / sum_exp.index_select(0, dst)).to(dtype=h.dtype).unsqueeze(-1)
 
-        msg = (h_src + e_feat.to(dtype=h.dtype)) * alpha
+        msg = ((h_src + e_feat) if e_feat is not None else h_src) * alpha
         out = torch.zeros_like(h, dtype=msg.dtype)
         out.scatter_add_(0, dst.unsqueeze(-1).unsqueeze(-1).expand_as(msg), msg)
 

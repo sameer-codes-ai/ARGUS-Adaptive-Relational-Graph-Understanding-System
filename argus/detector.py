@@ -217,14 +217,17 @@ class SemanticDetector(nn.Module):
                 continue
 
             det = results[i].boxes
-            boxes_px = det.xyxy.float().to(frames.device)
-            scores = det.conf.float().to(frames.device)
-            cids = det.cls.long().to(frames.device)
+            work_device = torch.device("cpu") if frames.device.type == "xpu" else frames.device
+            boxes_px = det.xyxy.float().to(work_device)
+            scores = det.conf.float().to(work_device)
+            cids = det.cls.long().to(work_device)
 
-            boxes_norm = boxes_px.clone()
-            boxes_norm[:, [0, 2]] /= float(max(w, 1))
-            boxes_norm[:, [1, 3]] /= float(max(h, 1))
-            boxes_norm.clamp_(0.0, 1.0)
+            scale = torch.tensor(
+                [float(max(w, 1)), float(max(h, 1)), float(max(w, 1)), float(max(h, 1))],
+                device=work_device,
+                dtype=torch.float32,
+            )
+            boxes_norm = (boxes_px / scale).clamp(0.0, 1.0)
 
             valid_box = (boxes_norm[:, 2] > boxes_norm[:, 0] + 1e-4) & (
                 boxes_norm[:, 3] > boxes_norm[:, 1] + 1e-4
@@ -247,10 +250,10 @@ class SemanticDetector(nn.Module):
                 sem = sem.index_select(0, topk)
 
             outputs.append(DetectionResult(
-                boxes=boxes_norm,
-                scores=scores,
-                class_ids=cids,
-                semantic_types=sem,
+                boxes=boxes_norm.to(frames.device),
+                scores=scores.to(frames.device),
+                class_ids=cids.to(frames.device),
+                semantic_types=sem.to(frames.device),
             ))
 
         return outputs
@@ -274,8 +277,8 @@ class SemanticDetector(nn.Module):
         aspect_ratio = heights / (widths + 1e-6)
 
         sem = torch.full((n,), 2, device=frame.device, dtype=torch.long)  # default: Generic object
-        sem[widths * heights > 0.25] = 1   # Large vehicle / boundary
-        sem[aspect_ratio > 1.3] = 0        # Person (tall boxes override)
+        sem = torch.where(widths * heights > 0.25, torch.ones_like(sem), sem)   # Large vehicle / boundary
+        sem = torch.where(aspect_ratio > 1.3, torch.zeros_like(sem), sem)       # Person (tall boxes override)
 
         return DetectionResult(
             boxes=boxes,

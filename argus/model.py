@@ -46,7 +46,8 @@ class ARGUS(nn.Module):
         # ── Module 1: Adaptive Frame Sampling Controller ─────────────────
         self.sampler = AdaptiveSampler(
             threshold=self.cfg.sampling_threshold,
-            max_gap=self.cfg.max_frame_gap
+            max_gap=self.cfg.max_frame_gap,
+            uniform_sampling=self.cfg.uniform_sampling,
         )
 
         # ── Module 2: Spatial Feature Backbone ───────────────────────────
@@ -66,53 +67,61 @@ class ARGUS(nn.Module):
                 stride=self.cfg.patch_size
             )
 
-        # ── Module 3: Semantic Scene Graph Construction ─────────────────
-        if self.cfg.use_semantic_detector:
-            self.detector = SemanticDetector(
-                confidence=self.cfg.detector_confidence,
-                max_objects=self.cfg.max_objects
-            )
-            in_node_dim = 10  # 6 kinematic + 3 semantic one-hot + 1 conf
-            edge_attr_dim = 7  # 4 kinematic + 3 relational (P2P, P2O, O2O)
-            self.graph_builder = DynamicSceneGraphBuilder(
-                max_objects=self.cfg.max_objects,
-                detector=self.detector,
-                use_semantic=True
-            )
-        else:
+        # ── Modules 3–5: Semantic Scene Graph, EdgeGAT & Cross-Attention ─
+        if not self.cfg.use_graph:
             self.detector = None
-            in_node_dim = 6   # 6 kinematic (center, size, velocity)
-            edge_attr_dim = 4  # 4 kinematic (dist, iou, rel_vel, persist)
-            self.graph_builder = DynamicSceneGraphBuilder(
-                max_objects=self.cfg.max_objects,
-                use_semantic=False
-            )
-
-        # Optional RoI visual feature extractor for graph nodes
-        if self.cfg.node_visual_dim > 0:
-            feat_chans = self.backbone.feat_dim if self.backbone is not None else self.cfg.dim
-            self.roi_extractor = RoIFeatureExtractor(
-                in_channels=feat_chans,
-                out_dim=self.cfg.node_visual_dim
-            )
-            in_node_dim += self.cfg.node_visual_dim
-        else:
+            self.graph_builder = None
             self.roi_extractor = None
+            self.edge_gat = None
+            self.fusion = None
+        else:
+            if self.cfg.use_semantic_detector:
+                self.detector = SemanticDetector(
+                    confidence=self.cfg.detector_confidence,
+                    max_objects=self.cfg.max_objects
+                )
+                in_node_dim = 10  # 6 kinematic + 3 semantic one-hot + 1 conf
+                edge_attr_dim = 7  # 4 kinematic + 3 relational (P2P, P2O, O2O)
+                self.graph_builder = DynamicSceneGraphBuilder(
+                    max_objects=self.cfg.max_objects,
+                    detector=self.detector,
+                    use_semantic=True
+                )
+            else:
+                self.detector = None
+                in_node_dim = 6   # 6 kinematic (center, size, velocity)
+                edge_attr_dim = 4  # 4 kinematic (dist, iou, rel_vel, persist)
+                self.graph_builder = DynamicSceneGraphBuilder(
+                    max_objects=self.cfg.max_objects,
+                    use_semantic=False
+                )
 
-        # ── Module 4: Relational Edge-Conditioned Graph Attention ─────────
-        self.edge_gat = EdgeGAT(
-            in_dim=in_node_dim,
-            edge_dim=edge_attr_dim,
-            out_dim=self.cfg.graph_dim,
-            heads=self.cfg.heads
-        )
+            # Optional RoI visual feature extractor for graph nodes
+            if self.cfg.node_visual_dim > 0:
+                feat_chans = self.backbone.feat_dim if self.backbone is not None else self.cfg.dim
+                self.roi_extractor = RoIFeatureExtractor(
+                    in_channels=feat_chans,
+                    out_dim=self.cfg.node_visual_dim
+                )
+                in_node_dim += self.cfg.node_visual_dim
+            else:
+                self.roi_extractor = None
 
-        # ── Module 5: Graph-Visual Cross-Attention Fusion ────────────────
-        self.fusion = GraphVisualFusion(
-            visual_dim=self.cfg.dim,
-            graph_dim=self.cfg.graph_dim,
-            heads=self.cfg.heads,
-        )
+            # ── Module 4: Relational Edge-Conditioned Graph Attention ─────
+            self.edge_gat = EdgeGAT(
+                in_dim=in_node_dim,
+                edge_dim=edge_attr_dim,
+                out_dim=self.cfg.graph_dim,
+                heads=self.cfg.heads,
+                use_edge_attrs=self.cfg.use_edge_attrs,
+            )
+
+            # ── Module 5: Graph-Visual Cross-Attention Fusion ────────────
+            self.fusion = GraphVisualFusion(
+                visual_dim=self.cfg.dim,
+                graph_dim=self.cfg.graph_dim,
+                heads=self.cfg.heads,
+            )
 
         # ── Module 6: Graph-Guided Visual Token Pruning ──────────────────
         self.pruner = GraphGuidedPruner(
@@ -185,6 +194,17 @@ class ARGUS(nn.Module):
         dt: int = 1,
         prev_graph_state: Optional[Dict[str, object]] = None,
     ):
+        if not self.cfg.use_graph or self.graph_builder is None or self.edge_gat is None or self.fusion is None:
+            pruned, topk_scores, topk_idx = self.pruner(patches, graph_affinity=None)
+            frame_token = pruned.sum(dim=1)
+            empty_boxes = torch.empty((0, 4), device=frame.device, dtype=torch.float32)
+            empty_edges = (
+                torch.empty((0,), device=frame.device, dtype=torch.long),
+                torch.empty((0,), device=frame.device, dtype=torch.long),
+            )
+            stats = self._compute_graph_stats(empty_boxes, empty_edges, None)
+            return frame_token, empty_boxes, topk_scores, topk_idx, None, None, stats
+
         det_boxes = det_result.boxes if hasattr(det_result, 'boxes') else det_result
 
         vis_features = None
@@ -265,11 +285,14 @@ class ARGUS(nn.Module):
             all_feat_maps = p
 
         # Single batched detection pass if supported, otherwise per-frame fallback
-        detector = self.graph_builder.detector
-        if hasattr(detector, "detect_batch"):
-            all_det_results = detector.detect_batch(all_selected_frames)
+        if self.cfg.use_graph and self.graph_builder is not None:
+            detector = self.graph_builder.detector
+            if hasattr(detector, "detect_batch"):
+                all_det_results = detector.detect_batch(all_selected_frames)
+            else:
+                all_det_results = [detector(f) for f in all_selected_frames]
         else:
-            all_det_results = [detector(f) for f in all_selected_frames]
+            all_det_results = [None] * all_selected_frames.shape[0]
 
         batch_tokens = []
         batch_boxes = []
@@ -340,12 +363,16 @@ class ARGUS(nn.Module):
         # Dynamic Attention Modulation from spatial velocity & temporal entropy
         mod_weights = self.sampler.compute_attention_modulation(raw_scores, selected_batches, max_t)
 
-        enriched, full_valid_mask = self.memory(
-            batch_tokens_t,
-            update=stream,
-            valid_mask=valid_mask,
-            return_mask=True,
-        )
+        if self.cfg.use_memory and self.cfg.memory_size > 0:
+            enriched, full_valid_mask = self.memory(
+                batch_tokens_t,
+                update=stream,
+                valid_mask=valid_mask,
+                return_mask=True,
+            )
+        else:
+            enriched = batch_tokens_t
+            full_valid_mask = valid_mask
         encoded = self.temporal_encoder(
             enriched,
             modulation=mod_weights,

@@ -853,3 +853,31 @@ def test_device_selection_and_xpu_support():
             assert len(pruner_grads) == 4 and sum(pruner_grads) > 0
 
 
+def test_ablation_modes_forward_and_backward():
+    """Verify all 6 ablation modes run forward+backward cleanly with finite loss and gradients."""
+    from argus.losses import anomaly_loss
+
+    ablation_cfgs = [
+        ARGUSConfig(image_size=64, patch_size=16, dim=64, graph_dim=32, max_objects=4, temporal_layers=1, heads=4, use_graph=False, use_edge_attrs=False),
+        ARGUSConfig(image_size=64, patch_size=16, dim=64, graph_dim=32, max_objects=4, temporal_layers=1, heads=4, use_graph=True, use_edge_attrs=False),
+        ARGUSConfig(image_size=64, patch_size=16, dim=64, graph_dim=32, max_objects=4, temporal_layers=1, heads=4, use_graph=True, node_visual_dim=0),
+        ARGUSConfig(image_size=64, patch_size=16, dim=64, graph_dim=32, max_objects=4, temporal_layers=1, heads=4, keep_ratio=1.0),
+        ARGUSConfig(image_size=64, patch_size=16, dim=64, graph_dim=32, max_objects=4, temporal_layers=1, heads=4, uniform_sampling=True),
+        ARGUSConfig(image_size=64, patch_size=16, dim=64, graph_dim=32, max_objects=4, temporal_layers=1, heads=4, memory_size=0, use_memory=False),
+    ]
+    x = torch.rand(2, 6, 3, 64, 64)
+    y = torch.tensor([0.0, 1.0])
+    for idx, cfg in enumerate(ablation_cfgs, 1):
+        model = ARGUS(cfg).train()
+        out = model(x, stream=(idx == 6))
+        assert out.scores.shape[0] == 2, f"ablation {idx} wrong batch shape"
+        assert torch.isfinite(out.scores).all(), f"ablation {idx} non-finite scores"
+        if cfg.uniform_sampling:
+            assert all(len(s) == 6 for s in out.sampled_indices)
+        loss, _ = anomaly_loss(out.scores, y, valid_mask=out.valid_mask)
+        assert torch.isfinite(loss), f"ablation {idx} non-finite loss"
+        loss.backward()
+        grad_sum = sum(p.grad.abs().sum().item() for p in model.parameters() if p.grad is not None)
+        assert grad_sum > 0, f"ablation {idx} produced zero gradients"
+
+
